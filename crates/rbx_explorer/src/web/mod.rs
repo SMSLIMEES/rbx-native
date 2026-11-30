@@ -160,6 +160,10 @@ struct App {
     attr_kind: usize,
     /// Where the insert dialog puts the new object.
     insert_parent: Option<Ref>,
+    /// The object the "move to" dialog moves.
+    move_ref: Option<Ref>,
+    /// The tree row being dragged (desktop drag and drop).
+    drag_ref: Option<Ref>,
 }
 
 thread_local! {
@@ -221,8 +225,17 @@ pub fn start() {
         edit_target: None,
         attr_kind: 0,
         insert_parent: None,
+        move_ref: None,
+        drag_ref: None,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
+    ui::set_draggable(
+        dom::window()
+            .match_media("(hover: hover) and (pointer: fine)")
+            .ok()
+            .flatten()
+            .is_some_and(|query| query.matches()),
+    );
     install_listeners();
     with_app(|app| {
         app.apply_theme();
@@ -367,6 +380,29 @@ fn target_id(event: &Event) -> String {
         .unwrap_or_default()
 }
 
+/// The tree row an event is over, and its instance.
+fn drag_row(event: &Event) -> Option<(Element, Ref)> {
+    let target = event.target()?.dyn_into::<Element>().ok()?;
+    let row = target.closest(".node[data-ref]").ok().flatten()?;
+    let referent = row.get_attribute("data-ref")?.parse::<u32>().ok()?;
+    Some((row, Ref::new(referent)))
+}
+
+fn clear_drop_marks() {
+    clear_class("drop-into");
+}
+
+/// Removes `class` from every tree row that has it.
+fn clear_class(class: &str) {
+    while let Some(row) = dom::document()
+        .query_selector(&format!(".node.{class}"))
+        .ok()
+        .flatten()
+    {
+        let _ = row.class_list().remove_1(class);
+    }
+}
+
 fn install_listeners() {
     let document: web_sys::EventTarget = dom::document().into();
     let window: web_sys::EventTarget = dom::window().into();
@@ -432,6 +468,51 @@ fn install_listeners() {
         if handled {
             event.prevent_default();
         }
+    });
+
+    // Dragging a tree row onto another moves it there (mouse only, see
+    // `ui::set_draggable`).
+    listen(&document, "dragstart", false, |event| {
+        let Some((row, referent)) = drag_row(&event) else {
+            return;
+        };
+        with_app(|app| app.drag_ref = Some(referent));
+        let _ = row.class_list().add_1("dragging");
+        if let Some(data) = event
+            .dyn_ref::<web_sys::DragEvent>()
+            .and_then(web_sys::DragEvent::data_transfer)
+        {
+            let _ = data.set_data("text/plain", &referent.value().to_string());
+            data.set_effect_allowed("move");
+        }
+    });
+    listen(&document, "dragover", false, |event| {
+        let dragging = with_app(|app| app.drag_ref).flatten();
+        let (Some(dragging), Some((row, target))) = (dragging, drag_row(&event)) else {
+            return;
+        };
+        clear_drop_marks();
+        if target != dragging {
+            event.prevent_default();
+            let _ = row.class_list().add_1("drop-into");
+        }
+    });
+    listen(&document, "drop", false, |event| {
+        let dragging = with_app(|app| app.drag_ref.take()).flatten();
+        clear_drop_marks();
+        let (Some(dragging), Some((_, target))) = (dragging, drag_row(&event)) else {
+            return;
+        };
+        event.prevent_default();
+        event.stop_propagation();
+        if target != dragging {
+            with_app(|app| app.move_into(dragging, Some(target)));
+        }
+    });
+    listen(&document, "dragend", false, |_| {
+        with_app(|app| app.drag_ref = None);
+        clear_drop_marks();
+        clear_class("dragging");
     });
 
     listen(&document, "scroll", true, |event| {
@@ -724,6 +805,14 @@ impl App {
 
     /// Sends the document to its place as a new version: saved (only
     /// Studio sees it) or published (new servers run it).
+    /// Runs action `act` on `referent`, as its sheet's chip would.
+    fn act_on(&mut self, act: &str, referent: Ref) {
+        if let Ok(button) = dom::document().create_element("button") {
+            let _ = button.set_attribute("data-ref", &referent.value().to_string());
+            self.act(act, &button);
+        }
+    }
+
     /// Runs action `act` as if a button with no data had been tapped.
     fn act_by_name(&mut self, act: &str) {
         if let Some(app) = dom::by_id("app") {
@@ -1980,6 +2069,14 @@ impl App {
                     .unwrap_or_default();
                 dom::set_html("ilist", &crate::edit_ui::insert_list(&value));
             }
+            "mq" => {
+                let value = dom::input("mq")
+                    .map(|input| input.value())
+                    .unwrap_or_default();
+                if let (Some(document), Some(referent)) = (self.document.as_ref(), self.move_ref) {
+                    dom::set_html("mlist", &crate::edit_ui::move_list(document, referent, &value));
+                }
+            }
             "pc" => self.color_picked(),
             "fq" => {
                 let value = dom::input("fq")
@@ -2008,7 +2105,9 @@ impl App {
             return true;
         }
         // Undo and redo of object edits, outside text fields.
-        let in_field = matches!(id, "q" | "iq" | "tx" | "pn" | "pc") || id.starts_with("pf");
+        let in_field = matches!(id, "q" | "iq" | "mq" | "tx" | "pn" | "pc" | "ta" | "fq" | "rq")
+            || id.starts_with("pf")
+            || id.starts_with("set-");
         if ctrl && self.screen == Screen::Doc && !in_field {
             let lower = name.to_lowercase();
             let act = match lower.as_str() {
@@ -2021,6 +2120,39 @@ impl App {
                 self.act(act, &app);
                 return true;
             }
+        }
+        if ctrl && name.eq_ignore_ascii_case("o") && !in_field {
+            pick();
+            return true;
+        }
+        // Desktop shortcuts on the selected object, as in Studio.
+        if self.screen == Screen::Doc && !in_field && self.overlay != Overlay::Dialog {
+            if let Some(selected) = self.selected {
+                let lower = name.to_lowercase();
+                let act = match (ctrl, lower.as_str()) {
+                    (false, "delete") => Some("del"),
+                    (false, "f2") => Some("rename"),
+                    (true, "d") => Some("dup"),
+                    (true, "c") => Some("copy-inst"),
+                    (true, "x") => Some("cut"),
+                    (true, "v") if self.clipboard.is_some() => Some("paste"),
+                    (true, "i") => Some("ins"),
+                    (true, "m") => Some("move"),
+                    _ => None,
+                };
+                if let Some(act) = act {
+                    self.act_on(act, selected);
+                    return true;
+                }
+            }
+        }
+        if name == "Enter" && id == "mq" {
+            let first = dom::by_id("mlist")
+                .and_then(|list| list.query_selector("[data-key]:not([disabled])").ok().flatten());
+            if let Some(button) = first {
+                self.act("move-to", &button);
+            }
+            return true;
         }
         if name == "Enter" && (matches!(id, "tx" | "pn" | "iq") || id.starts_with("pf")) {
             return self.dialog_enter(id);

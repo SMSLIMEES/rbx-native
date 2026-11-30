@@ -39,6 +39,13 @@ pub enum Op {
         parent: Option<Ref>,
         index: usize,
     },
+    /// A subtree moved to another parent (or another place among its
+    /// siblings).
+    Moved {
+        root: Ref,
+        from: (Option<Ref>, usize),
+        to: (Option<Ref>, usize),
+    },
     /// Several changes that undo as one (a paste of many objects).
     Batch(Vec<Op>),
 }
@@ -47,7 +54,7 @@ impl Op {
     /// Whether the step adds or removes instances.
     pub fn is_structural(&self) -> bool {
         match self {
-            Op::Added { .. } | Op::Removed { .. } => true,
+            Op::Added { .. } | Op::Removed { .. } | Op::Moved { .. } => true,
             Op::Batch(ops) => ops.iter().any(Op::is_structural),
             _ => false,
         }
@@ -203,6 +210,12 @@ impl Document {
                     self.restore(*root, *parent, *index);
                     Some(*root)
                 }
+            }
+            Op::Moved { root, from, to } => {
+                let (parent, index) = if forward { to } else { from };
+                self.dom.set_parent(*root, *parent);
+                self.dom.move_to_index(*root, *index);
+                Some(*root)
             }
             Op::Batch(ops) => {
                 let mut focus = None;
@@ -487,6 +500,82 @@ impl Document {
         Ok(())
     }
 
+    /// Whether `referent` may go under `parent` (`None`: the root of a
+    /// model): not into itself or its own subtree, not a service, and only
+    /// a model has room at the root.
+    pub fn can_move_to(&self, referent: Ref, parent: Option<Ref>) -> Result<(), String> {
+        if !self.can_delete(referent) {
+            return Err("службу переместить нельзя".into());
+        }
+        match parent {
+            None if self.kind == Kind::Place => Err("в корень плейса можно класть только службы".into()),
+            None => Ok(()),
+            Some(parent) => {
+                if self.dom.get(parent).is_none() {
+                    return Err("объекта больше нет".into());
+                }
+                let mut at = Some(parent);
+                while let Some(ancestor) = at {
+                    if ancestor == referent {
+                        return Err("нельзя переместить объект внутрь него самого".into());
+                    }
+                    at = self.dom.parent(ancestor);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Moves `referent` (with everything under it) to the end of
+    /// `parent`'s children. Returns whether anything changed.
+    pub fn move_to(&mut self, referent: Ref, parent: Option<Ref>) -> Result<bool, String> {
+        self.can_move_to(referent, parent)?;
+        let from = (
+            self.dom.parent(referent),
+            self.dom.index_in_parent(referent).unwrap_or(0),
+        );
+        if from.0 == parent {
+            return Ok(false);
+        }
+        self.dom.set_parent(referent, parent);
+        let to = (parent, self.dom.index_in_parent(referent).unwrap_or(0));
+        self.push(Op::Moved {
+            root: referent,
+            from,
+            to,
+        });
+        Ok(true)
+    }
+
+    /// Every instance `referent` may move under, in tree order with its
+    /// depth: the candidates for "move to…". `None` is a model's root.
+    pub fn move_targets(&self, referent: Ref) -> Vec<(Option<Ref>, usize)> {
+        let mut out = Vec::new();
+        if self.kind != Kind::Place {
+            out.push((None, 0));
+        }
+        let base = usize::from(self.kind != Kind::Place);
+        let mut stack: Vec<(Ref, usize)> = self
+            .dom
+            .root_refs()
+            .iter()
+            .rev()
+            .map(|&root| (root, base))
+            .collect();
+        while let Some((at, depth)) = stack.pop() {
+            if at == referent {
+                continue;
+            }
+            out.push((Some(at), depth));
+            if let Some(instance) = self.dom.get(at) {
+                for &child in instance.children().iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+        out
+    }
+
     /// A copy of `referent` next to it.
     pub fn duplicate(&mut self, referent: Ref) -> Result<Ref, String> {
         if !self.can_delete(referent) {
@@ -650,7 +739,7 @@ pub fn copy_subtrees(
 /// spellings of one thing (a part's colour is saved as `Color3uint8`; a
 /// number typed in is `Float64` but the property may be `Float32`).
 /// What the insert picker offers first, in this order.
-const COMMON_CLASSES: &[&str] = &[
+pub const COMMON_CLASSES: &[&str] = &[
     "Part",
     "Model",
     "Folder",
@@ -912,6 +1001,43 @@ mod tests {
         // Services stay.
         let storage = find(&doc, "ReplicatedStorage");
         assert!(doc.delete(storage).is_err());
+    }
+
+    #[test]
+    fn move_to_another_parent_and_back() {
+        let mut doc = place();
+        let model = find(&doc, "Car");
+        let body = find(&doc, "Body");
+        let weld = find(&doc, "Weld");
+        let storage = find(&doc, "ReplicatedStorage");
+        assert!(doc.move_to(body, Some(storage)).unwrap());
+        assert_eq!(names(&doc, model), ["Weld", "Wheel"]);
+        assert_eq!(names(&doc, storage), ["Body"]);
+        // Same instance: the weld still points at it.
+        assert_eq!(
+            doc.dom().get(weld).unwrap().properties().get("Part0"),
+            Some(&Variant::Ref(body))
+        );
+        assert!(doc.is_dirty());
+        doc.undo();
+        assert_eq!(names(&doc, model), ["Body", "Weld", "Wheel"]);
+        assert!(!doc.is_dirty());
+        doc.redo();
+        assert_eq!(names(&doc, storage), ["Body"]);
+        // Not into itself, not a service, not to a place's root.
+        assert!(doc.move_to(model, Some(model)).is_err());
+        let wheel = find(&doc, "Wheel");
+        assert!(doc.move_to(model, Some(wheel)).is_err());
+        assert!(doc.move_to(storage, Some(model)).is_err());
+        assert!(doc.move_to(model, None).is_err());
+        // Already there: nothing to undo.
+        let steps = doc.change_count();
+        assert!(!doc.move_to(wheel, Some(model)).unwrap());
+        assert_eq!(doc.change_count(), steps);
+        // The candidates leave out the object's own subtree.
+        let targets = doc.move_targets(model);
+        assert!(targets.iter().all(|(r, _)| *r != Some(model) && *r != Some(wheel)));
+        assert!(targets.contains(&(Some(storage), 0)));
     }
 
     #[test]

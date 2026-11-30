@@ -367,6 +367,35 @@ impl App {
                 self.edit_dialog(&edit_ui::insert_dialog(&name, ""));
             }
             "ins-class" => self.insert_class(&key),
+            "move" => {
+                let (Some(referent), Some(document)) = (referent, self.document.as_ref()) else {
+                    return true;
+                };
+                if let Err(message) = document.can_move_to(referent, document.dom().parent(referent)) {
+                    self.snack(&message);
+                    return true;
+                }
+                self.move_ref = Some(referent);
+                self.sheet_ref = Some(referent);
+                self.edit_dialog(&edit_ui::move_dialog(document, referent, ""));
+                if let Some(input) = dom::input("mq") {
+                    let _ = input.focus();
+                }
+            }
+            "move-to" => {
+                let Some(referent) = self.move_ref else {
+                    return true;
+                };
+                let target = if key == "root" {
+                    None
+                } else {
+                    match key.parse::<u32>() {
+                        Ok(value) => Some(Ref::new(value)),
+                        Err(_) => return true,
+                    }
+                };
+                self.move_into(referent, target);
+            }
             "dup" => {
                 let (Some(referent), Some(document)) = (referent, self.document.as_mut()) else {
                     return true;
@@ -593,6 +622,30 @@ impl App {
                 }
             }
             Err(message) => self.field_error(&message),
+        }
+    }
+
+    /// Moves `referent` under `target` (a "move to" pick or a drop).
+    pub(super) fn move_into(&mut self, referent: Ref, target: Option<Ref>) {
+        let Some(document) = self.document.as_mut() else {
+            return;
+        };
+        let place = target
+            .and_then(|r| document.dom().get(r))
+            .map_or_else(|| document.name().to_string(), |i| i.name().to_string());
+        match document.move_to(referent, target) {
+            Ok(moved) => {
+                self.move_ref = None;
+                self.sheet_ref = None;
+                self.close_overlay();
+                if moved {
+                    self.changed(Some(referent));
+                    self.snack(&format!("Перемещено в «{place}»"));
+                } else {
+                    self.snack("Объект уже здесь");
+                }
+            }
+            Err(message) => self.snack(&message),
         }
     }
 

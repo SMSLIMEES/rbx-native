@@ -111,6 +111,16 @@ ICONS = [
     ("LOGIN", "login"),
     ("SYSTEM_UPDATE", "system_update_alt"),
     ("CHECK_CIRCLE", "check_circle"),
+    # Moving objects, settings, the desktop build.
+    ("DRIVE_FILE_MOVE", "drive_file_move"),
+    ("SETTINGS", "settings"),
+    ("LANGUAGE", "language"),
+    ("FORMAT_PAINT", "format_paint"),
+    ("COLORS", "colors"),
+    ("RESTART_ALT", "restart_alt"),
+    ("FORMAT_SIZE", "format_size"),
+    ("DRAG_INDICATOR", "drag_indicator"),
+    ("CATEGORY", "category"),
     # Classes in the Explorer (filled reads better at 20 px).
     ("C_PUBLIC", "public-fill"),
     ("C_GROUP", "group-fill"),

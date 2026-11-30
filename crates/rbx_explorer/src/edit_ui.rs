@@ -7,8 +7,8 @@ use rbx_dom::{Ref, Variant, WeakDom};
 use rbx_reflection::ReflectionDatabase;
 
 use crate::document::Document;
-use crate::edit::insertable_classes;
-use crate::icons::{class_icon, icon, svg, symbols as s};
+use crate::edit::{insertable_classes, COMMON_CLASSES};
+use crate::icons::{class_icon, icon, svg, symbols as s, Family};
 use crate::props::{self, Edit};
 use crate::ui::{dialog, esc, property_row};
 
@@ -37,6 +37,7 @@ pub fn sheet_actions(document: &Document, referent: Ref, clipboard: Option<&str>
     }
     if deletable {
         chip(&mut out, "rename", s::EDIT, "Переименовать", "");
+        chip(&mut out, "move", s::DRIVE_FILE_MOVE, "Переместить", "");
         chip(&mut out, "dup", s::LIBRARY_ADD, "Дублировать", "");
         chip(&mut out, "copy-inst", s::CONTENT_COPY, "Копировать", "");
         chip(&mut out, "cut", s::CONTENT_CUT, "Вырезать", "");
@@ -111,15 +112,26 @@ pub fn insert_dialog(parent: &str, query: &str) -> String {
     )
 }
 
-/// The classes matching `query`: the common ones first, then the rest.
+/// Which heading of the insert picker a class goes under.
+fn family_heading(family: Family) -> (usize, &'static str) {
+    match family {
+        Family::Part => (0, "Детали и модели"),
+        Family::Script | Family::LocalScript | Family::Module => (1, "Скрипты"),
+        Family::Gui => (2, "Интерфейс"),
+        Family::Value => (3, "Значения и события"),
+        Family::Effect => (4, "Свет, звук и эффекты"),
+        Family::Container | Family::Service => (5, "Контейнеры"),
+        Family::Other => (6, "Прочее"),
+    }
+}
+
+/// The classes matching `query`. With no query, every class an insert can
+/// make: the common ones first, then the rest grouped like Studio's
+/// "Insert Object" (parts, scripts, GUI…), each group by name.
 pub fn insert_list(query: &str) -> String {
     let query = query.trim().to_lowercase();
     let mut out = String::new();
-    let mut shown = 0;
-    for class in insertable_classes() {
-        if !query.is_empty() && !class.to_lowercase().contains(&query) {
-            continue;
-        }
+    let item = |out: &mut String, class: &str| {
         let (glyph, family) = class_icon(class);
         let _ = write!(
             out,
@@ -127,17 +139,161 @@ pub fn insert_list(query: &str) -> String {
             family.css(),
             icon(glyph)
         );
-        shown += 1;
-        if shown >= 80 {
-            break;
+    };
+    let head = |out: &mut String, title: &str, count: usize| {
+        let _ = write!(
+            out,
+            "<div class=\"pick-head\">{}<span class=\"n\">{count}</span></div>",
+            esc(title)
+        );
+    };
+    if !query.is_empty() {
+        let found: Vec<&String> = insertable_classes()
+            .iter()
+            .filter(|class| class.to_lowercase().contains(&query))
+            .collect();
+        if found.is_empty() {
+            out.push_str(
+                "<div class=\"t-body-s muted\" style=\"padding:12px 0\">Такого класса нет</div>",
+            );
+        }
+        for class in found {
+            item(&mut out, class);
+        }
+        return out;
+    }
+    let all = insertable_classes();
+    let common: Vec<&String> = all
+        .iter()
+        .filter(|class| COMMON_CLASSES.contains(&class.as_str()))
+        .collect();
+    head(&mut out, "Часто используемые", common.len());
+    for class in &common {
+        item(&mut out, class);
+    }
+    let mut groups: Vec<(usize, &'static str, Vec<&String>)> = Vec::new();
+    for class in all.iter().filter(|class| !COMMON_CLASSES.contains(&class.as_str())) {
+        let (order, title) = family_heading(class_icon(class).1);
+        match groups.iter_mut().find(|(o, _, _)| *o == order) {
+            Some((_, _, list)) => list.push(class),
+            None => groups.push((order, title, vec![class])),
         }
     }
-    if shown == 0 {
-        out.push_str(
-            "<div class=\"t-body-s muted\" style=\"padding:12px 0\">Такого класса нет</div>",
-        );
+    groups.sort_by_key(|(order, _, _)| *order);
+    for (_, title, list) in groups {
+        head(&mut out, title, list.len());
+        for class in list {
+            item(&mut out, class);
+        }
     }
     out
+}
+
+/// "Move to…": where `referent` can go, as a list to tap. With no query
+/// the services and two levels under them; a search reaches everything.
+pub fn move_dialog(document: &Document, referent: Ref, query: &str) -> String {
+    let name = document
+        .dom()
+        .get(referent)
+        .map(|instance| instance.name().to_string())
+        .unwrap_or_default();
+    let body = format!(
+        "<div class=\"t-body-s muted\">Куда переместить «{}» вместе со всем, что внутри</div><label class=\"field\"><input id=\"mq\" type=\"search\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Поиск объекта</span></label><div class=\"pick-list\" id=\"mlist\">{}</div>",
+        esc(&name),
+        esc(query),
+        move_list(document, referent, query)
+    );
+    dialog(
+        Some(s::DRIVE_FILE_MOVE),
+        "Переместить",
+        &body,
+        &[("dismiss", "Отмена", "text")],
+    )
+}
+
+/// The rows of [`move_dialog`].
+pub fn move_list(document: &Document, referent: Ref, query: &str) -> String {
+    const LIMIT: usize = 400;
+    let query = query.trim().to_lowercase();
+    let dom = document.dom();
+    let current = dom.parent(referent);
+    let mut out = String::new();
+    let mut shown = 0;
+    let mut more = false;
+    for (target, depth) in document.move_targets(referent) {
+        let (label, class) = match target.and_then(|r| dom.get(r)) {
+            Some(instance) => (instance.name().to_string(), instance.class().to_string()),
+            None if target.is_none() => (document.name().to_string(), String::new()),
+            None => continue,
+        };
+        if query.is_empty() {
+            if depth > 2 {
+                continue;
+            }
+        } else if !label.to_lowercase().contains(&query) && !class.to_lowercase().contains(&query) {
+            continue;
+        }
+        if shown >= LIMIT {
+            more = true;
+            break;
+        }
+        shown += 1;
+        let (glyph, family) = if class.is_empty() {
+            (s::DESCRIPTION, Family::Container)
+        } else {
+            class_icon(&class)
+        };
+        let here = target == current;
+        let key = target.map_or_else(|| "root".to_string(), |r| r.value().to_string());
+        // A search shows where each match lives instead of indenting.
+        let (indent, sub) = if query.is_empty() {
+            (depth * 16, String::new())
+        } else {
+            (0, target.map(|r| path_of(dom, r)).unwrap_or_default())
+        };
+        let _ = write!(
+            out,
+            "<button class=\"pick st{}\" data-act=\"move-to\" data-key=\"{key}\" style=\"padding-left:{}px\"{}><span class=\"ic {}\">{}</span><span class=\"pt\"><span>{}</span>{}</span>{}</button>",
+            if here { " here" } else { "" },
+            8 + indent,
+            if here { " disabled" } else { "" },
+            family.css(),
+            icon(glyph),
+            esc(&label),
+            if sub.is_empty() {
+                String::new()
+            } else {
+                format!("<span class=\"ps\">{}</span>", esc(&sub))
+            },
+            if here {
+                "<span class=\"ps\">сейчас здесь</span>"
+            } else {
+                ""
+            }
+        );
+    }
+    if shown == 0 {
+        out.push_str("<div class=\"t-body-s muted\" style=\"padding:12px 0\">Ничего не нашлось</div>");
+    } else if more {
+        out.push_str("<div class=\"t-body-s muted\" style=\"padding:12px 0\">Показаны не все — уточните поиск</div>");
+    } else if query.is_empty() {
+        out.push_str("<div class=\"t-body-s muted\" style=\"padding:12px 0\">Объекты глубже — через поиск</div>");
+    }
+    out
+}
+
+/// "Workspace › Map", the ancestors of `referent` (itself excluded).
+fn path_of(dom: &WeakDom, referent: Ref) -> String {
+    let mut names = Vec::new();
+    let mut at = dom.parent(referent);
+    while let Some(ancestor) = at {
+        if let Some(instance) = dom.get(ancestor) {
+            names.push(instance.name().to_string());
+        }
+        at = dom.parent(ancestor);
+    }
+    names.reverse();
+    names.join(" › ")
 }
 
 /// A dialog with one text field (`id`), for names and tags.
@@ -355,6 +511,30 @@ mod tests {
         assert!(insert_list("zzzz").contains("нет"));
         // Services are not offered.
         assert!(!insert_list("Workspace").contains("data-key=\"Workspace\""));
+        // Nothing is cut off: every insertable class is in the full list.
+        assert_eq!(all.matches("data-act=\"ins-class\"").count(), insertable_classes().len());
+        assert!(insertable_classes().len() > 200);
+        assert!(all.contains("Прочее") && all.contains("Интерфейс"));
+    }
+
+    #[test]
+    fn move_list_skips_the_object_itself() {
+        let mut dom = WeakDom::new();
+        let workspace = dom.new_instance("Workspace", "Workspace", None);
+        let model = dom.new_instance("Model", "Car", Some(workspace));
+        dom.new_instance("Part", "Wheel", Some(model));
+        dom.new_instance("Folder", "Bin", Some(workspace));
+        dom.new_instance("ReplicatedStorage", "ReplicatedStorage", None);
+        let document =
+            Document::open("p.rbxl", &rbx_binary::serialize(&dom).unwrap()).unwrap();
+        let ws = document.dom().root_refs()[0];
+        let car = document.dom().get(ws).unwrap().children()[0];
+        let html = move_list(&document, car, "");
+        assert!(html.contains("Bin") && html.contains("ReplicatedStorage"));
+        assert!(!html.contains("Wheel") && !html.contains(">Car<"));
+        assert!(html.contains("сейчас здесь"));
+        let found = move_list(&document, car, "bin");
+        assert!(found.contains("Workspace") && !found.contains("ReplicatedStorage"));
     }
 
     #[test]

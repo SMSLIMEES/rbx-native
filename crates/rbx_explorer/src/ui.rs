@@ -677,6 +677,16 @@ fn marked_name(name: &str, query: &str) -> String {
     }
 }
 
+thread_local! {
+    /// Whether tree rows can be dragged onto each other (a mouse, not a
+    /// finger: on a phone a long press must not start a drag).
+    static DRAGGABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_draggable(on: bool) {
+    DRAGGABLE.with(|cell| cell.set(on));
+}
+
 /// The tree rows `range` of `explorer`, absolutely positioned.
 pub fn tree_rows(
     document: &Document,
@@ -713,8 +723,13 @@ pub fn tree_rows(
         };
         let _ = write!(
             out,
-            "<div class=\"node st{sel}\" style=\"top:{}px\" data-act=\"row\" data-ref=\"{referent}\"><span class=\"pill\"></span><span class=\"guides\" style=\"width:{}px\"></span>",
+            "<div class=\"node st{sel}\" style=\"top:{}px\" data-act=\"row\" data-ref=\"{referent}\"{}><span class=\"pill\"></span><span class=\"guides\" style=\"width:{}px\"></span>",
             index as f64 * ROW_HEIGHT,
+            if DRAGGABLE.with(std::cell::Cell::get) {
+                " draggable=\"true\""
+            } else {
+                ""
+            },
             u32::from(row.depth) * 20
         );
         if row.has_children && !explorer.is_filtered() {
