@@ -9,6 +9,7 @@
 //! wasm side (`web`, only on wasm32) wires it to a WebView page.
 
 pub mod cloud;
+pub mod complete;
 pub mod document;
 pub mod explorer;
 pub mod highlight;

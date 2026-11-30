@@ -197,6 +197,12 @@ impl Editor {
         dom::set_html("marks", &html);
     }
 
+    /// The caret (bytes), if nothing is selected.
+    pub fn caret(&self) -> Option<usize> {
+        let (start, end) = self.selection;
+        (start == end).then_some(end)
+    }
+
     /// Reads the textarea's selection into `selection`; returns whether
     /// the caret moved to another line.
     pub fn sync_selection(&mut self) -> bool {

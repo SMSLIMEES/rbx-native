@@ -20,7 +20,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, KeyboardEvent};
 
 use crate::cloud::{place_file_name, place_id_from, CloudState, CloudTarget};
-use crate::document::{Document, Format, Kind};
+use crate::complete::{api::Api, complete, Completion};
+use crate::document::{script_kind, Document, Format, Kind, ScriptKind};
 use crate::explorer::{all_scripts, path_names, Explorer};
 use crate::history::History;
 use crate::icons::symbols as s;
@@ -127,6 +128,11 @@ struct App {
     cloud_loading: Option<CloudTarget>,
     /// An upload in flight: format, size, whether it publishes, then what.
     pending_cloud: Option<(Format, usize, bool, AfterSave)>,
+    /// The autocomplete strip, while it shows: the suggestions, the caret
+    /// they are for, and the chip Tab takes.
+    completion: Option<(Completion, usize, usize)>,
+    /// Whether to suggest at all (the editor menu turns it off).
+    complete_on: bool,
 }
 
 thread_local! {
@@ -179,6 +185,8 @@ pub fn start() {
         cloud_target: None,
         cloud_loading: None,
         pending_cloud: None,
+        completion: None,
+        complete_on: dom::storage_get("complete").as_deref() != Some("off"),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     install_listeners();
@@ -339,7 +347,7 @@ fn install_listeners() {
     listen(&document, "mousedown", false, |event| {
         if let Some(element) = act_target(&event) {
             let act = element.get_attribute("data-act").unwrap_or_default();
-            if matches!(act.as_str(), "key" | "undo" | "redo") {
+            if matches!(act.as_str(), "key" | "undo" | "redo" | "complete") {
                 event.prevent_default();
             }
         }
@@ -404,6 +412,16 @@ fn install_listeners() {
                 if focused {
                     editor.sync_selection();
                 }
+            }
+            // The caret went elsewhere (a tap, an arrow key): the
+            // suggestions are for a place it has left.
+            let caret = app.editor.as_ref().and_then(Editor::caret);
+            if app
+                .completion
+                .as_ref()
+                .is_some_and(|(_, at, _)| Some(*at) != caret)
+            {
+                app.hide_completion();
             }
         });
     });
@@ -1030,10 +1048,19 @@ impl App {
         };
         dom::set_html("app", &ui::editor_screen(document, editor.referent));
         editor.mount(self.font_size);
+        self.completion = None;
         self.update_editor_buttons();
+        if self.complete_on {
+            // Read the API dump now, while the user reads the script,
+            // rather than on the first key press.
+            dom::timeout(400, || {
+                let _ = Api::shared();
+            });
+        }
     }
 
     fn leave_editor(&mut self) {
+        self.completion = None;
         if let Some(editor) = self.editor.take() {
             self.histories.insert(editor.referent, editor.history);
         }
@@ -1069,6 +1096,99 @@ impl App {
         let edited = document.is_edited(editor.referent);
         dom::set_hidden("ed-dirty", !edited);
         self.update_editor_buttons();
+    }
+
+    // ---- autocomplete ----------------------------------------------------
+
+    /// Suggestions for the word at the caret, or none.
+    fn refresh_completion(&mut self) {
+        let found = (|| {
+            if !self.complete_on {
+                return None;
+            }
+            let editor = self.editor.as_ref()?;
+            if editor.find_open {
+                return None;
+            }
+            let caret = editor.caret()?;
+            let class = self
+                .document
+                .as_ref()
+                .and_then(|document| script_kind(document.dom(), editor.referent))
+                .map_or("Script", |kind| match kind {
+                    ScriptKind::Server => "Script",
+                    ScriptKind::Client => "LocalScript",
+                    ScriptKind::Module => "ModuleScript",
+                });
+            let completion = complete(&editor.text, caret, class, Api::shared())?;
+            Some((completion, caret))
+        })();
+        match found {
+            Some((completion, caret)) => {
+                dom::set_html("suggest", &ui::suggestions(&completion, 0));
+                dom::set_hidden("suggest", false);
+                if let Some(strip) = dom::html_by_id("suggest") {
+                    strip.set_scroll_left(0);
+                }
+                self.completion = Some((completion, caret, 0));
+            }
+            None => self.hide_completion(),
+        }
+    }
+
+    fn hide_completion(&mut self) {
+        if self.completion.take().is_some() {
+            dom::set_hidden("suggest", true);
+            dom::set_html("suggest", "");
+        }
+    }
+
+    /// Alt+↑/↓ on a keyboard: which chip Tab takes.
+    fn move_completion(&mut self, forward: bool) {
+        let Some((completion, _, selected)) = self.completion.as_mut() else {
+            return;
+        };
+        let count = completion.items.len().min(120);
+        if count == 0 {
+            return;
+        }
+        *selected = if forward {
+            (*selected + 1) % count
+        } else {
+            (*selected + count - 1) % count
+        };
+        dom::set_html("suggest", &ui::suggestions(completion, *selected));
+        if let Some(chip) =
+            dom::by_id("suggest").and_then(|strip| strip.query_selector(".sg.on").ok().flatten())
+        {
+            chip.scroll_into_view_with_bool(false);
+        }
+    }
+
+    /// Types suggestion `index` over the word at the caret.
+    fn accept_completion(&mut self, index: usize) {
+        let Some((completion, _, _)) = self.completion.take() else {
+            return;
+        };
+        dom::set_hidden("suggest", true);
+        dom::set_html("suggest", "");
+        let Some(item) = completion.items.get(index) else {
+            return;
+        };
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.text.len() < completion.end {
+            return;
+        }
+        let caret = completion.start + item.insert.len() - item.back.min(item.insert.len());
+        editor.replace(
+            completion.start,
+            completion.end,
+            &item.insert,
+            (caret, caret),
+        );
+        self.after_edit();
     }
 
     fn update_editor_buttons(&self) {
@@ -1470,9 +1590,11 @@ impl App {
                 self.after_edit();
             }
             "key" => {
+                let mut typed = false;
                 if let Some(editor) = self.editor.as_mut() {
                     if let Some(text) = element.get_attribute("data-insert") {
                         editor.insert(&text);
+                        typed = true;
                     } else {
                         match element.get_attribute("data-key").as_deref() {
                             Some("tab") => editor.tab(false),
@@ -1483,6 +1605,32 @@ impl App {
                     }
                 }
                 self.after_edit();
+                if typed {
+                    // `.`, `:` and `"` are where suggestions start.
+                    self.refresh_completion();
+                } else {
+                    self.hide_completion();
+                }
+            }
+            "complete" => {
+                let index = element
+                    .get_attribute("data-i")
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .unwrap_or(0);
+                self.accept_completion(index);
+            }
+            "complete-toggle" => {
+                self.close_overlay();
+                self.complete_on = !self.complete_on;
+                dom::storage_set("complete", if self.complete_on { "on" } else { "off" });
+                if !self.complete_on {
+                    self.hide_completion();
+                }
+                self.snack(if self.complete_on {
+                    "Автодополнение включено"
+                } else {
+                    "Автодополнение выключено"
+                });
             }
             "editor-menu" => {
                 let size = self.font_size;
@@ -1491,6 +1639,12 @@ impl App {
                     Some(("goto", s::FORMAT_LIST_NUMBERED, "Перейти к строке…", "")),
                     Some(("font-up", s::TEXT_INCREASE, "Крупнее", &size_label)),
                     Some(("font-down", s::TEXT_DECREASE, "Мельче", "")),
+                    Some((
+                        "complete-toggle",
+                        s::MATCH_WORD,
+                        "Автодополнение",
+                        if self.complete_on { "Вкл" } else { "Выкл" },
+                    )),
                     None,
                     Some(("editor-info", s::INFO, "Свойства скрипта", "")),
                     Some(("editor-reveal", s::ACCOUNT_TREE, "Показать в дереве", "")),
@@ -1610,6 +1764,7 @@ impl App {
                 let changed = self.editor.as_mut().is_some_and(Editor::on_input);
                 if changed {
                     self.after_edit();
+                    self.refresh_completion();
                 }
             }
             "fq" => {
@@ -1628,6 +1783,10 @@ impl App {
         let name = key.key();
         let ctrl = key.ctrl_key() || key.meta_key();
         if name == "Escape" {
+            if self.completion.is_some() {
+                self.hide_completion();
+                return true;
+            }
             return self.back();
         }
         if ctrl && name.eq_ignore_ascii_case("s") && self.document.is_some() {
@@ -1636,6 +1795,23 @@ impl App {
         }
         match id {
             "ta" => {
+                if self.completion.is_some() {
+                    match name.as_str() {
+                        "Tab" if !key.shift_key() => {
+                            let selected = self
+                                .completion
+                                .as_ref()
+                                .map_or(0, |(_, _, selected)| *selected);
+                            self.accept_completion(selected);
+                            return true;
+                        }
+                        "ArrowDown" | "ArrowUp" if key.alt_key() => {
+                            self.move_completion(name == "ArrowDown");
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
                 let Some(editor) = self.editor.as_mut() else {
                     return false;
                 };

@@ -498,6 +498,32 @@ svg.i.xs { width: 16px; height: 16px; }
 .key.accent { background: var(--secondary-container); color: var(--on-secondary-container); }
 .key svg.i { width: 20px; height: 20px; }
 
+/* Autocomplete: a strip of chips right above the key row. */
+.suggest { flex: none; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 8px 8px 0;
+  background: var(--surface-container); border-top: 1px solid color-mix(in srgb, var(--outline-variant) 50%, transparent);
+  animation: suggest-in 140ms var(--ease-decel); }
+.suggest[hidden] { display: none; }
+.suggest + .keys { border-top: 0; }
+.suggest::-webkit-scrollbar { display: none; }
+@keyframes suggest-in { from { opacity: 0; transform: translateY(4px); } }
+.sg { flex: none; height: 36px; max-width: 300px; display: inline-flex; align-items: center; gap: 6px; padding: 0 12px 0 8px;
+  border-radius: 10px; background: var(--surface-container-highest); color: var(--on-surface); white-space: nowrap;
+  font-family: var(--font-mono); font-size: 13.5px; }
+.sg.on { background: var(--secondary-container); color: var(--on-secondary-container);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--on-secondary-container) 25%, transparent); }
+.sg .sk { width: 18px; height: 18px; flex: none; }
+.sg .sl { overflow: hidden; text-overflow: ellipsis; }
+.sg .sl b { font-weight: 700; color: var(--primary); }
+.sg.on .sl b { color: inherit; }
+.sg .sd { font-family: inherit; font-size: 11px; color: var(--on-surface-variant); max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+.sg.k-fn .sk { color: var(--syn-function); }
+.sg.k-prop .sk { color: var(--syn-builtin); }
+.sg.k-ev .sk { color: var(--syn-constant); }
+.sg.k-kw .sk { color: var(--syn-keyword); }
+.sg.k-cls .sk, .sg.k-lib .sk { color: var(--syn-string); }
+.sg.k-enum .sk { color: var(--syn-number); }
+.sg.k-var .sk { color: var(--on-surface-variant); }
+
 .find { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 8px 8px 8px 16px; background: var(--surface-container);
   border-bottom: 1px solid color-mix(in srgb, var(--outline-variant) 50%, transparent); animation: find-in 220ms var(--ease-decel); }
 @keyframes find-in { from { opacity: 0; transform: translateY(-8px); } }

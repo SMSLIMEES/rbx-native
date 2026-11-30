@@ -80,6 +80,16 @@ ICONS = [
     ("OPEN_IN_NEW", "open_in_new"),
     ("ACCOUNT_CIRCLE", "account_circle"),
     ("ROCKET_LAUNCH", "rocket_launch"),
+    # Script autocomplete: one per kind of suggestion.
+    ("K_FUNCTION", "function"),
+    ("K_EVENT", "bolt"),
+    ("K_PROPERTY", "data_object"),
+    ("K_CLASS", "category"),
+    ("K_ENUM", "format_list_bulleted"),
+    ("K_KEYWORD", "abc"),
+    ("K_VARIABLE", "variables"),
+    ("K_LIBRARY", "package_2"),
+    ("MATCH_WORD", "match_word"),
     # Classes in the Explorer (filled reads better at 20 px).
     ("C_PUBLIC", "public-fill"),
     ("C_GROUP", "group-fill"),

@@ -9,6 +9,7 @@ use std::fmt::Write;
 use rbx_dom::{Ref, WeakDom};
 
 use crate::cloud::CloudState;
+use crate::complete::{Completion, Kind as SuggestionKind};
 use crate::document::{script_kind, Document, Format, Kind, ScriptKind};
 use crate::explorer::{find_folded, path_names, Explorer, Row};
 use crate::highlight::{push_escaped, render_line, State};
@@ -817,6 +818,7 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
     );
     out.push_str("<div class=\"fr\"><input id=\"fr\" placeholder=\"Заменить на\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn text st\" data-act=\"replace-one\">Заменить</button><button class=\"btn text st\" data-act=\"replace-all\">Все</button></div></div>");
     out.push_str("<div class=\"editor\"><div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"Код скрипта\"></textarea></div></div></div>");
+    out.push_str("<div class=\"suggest\" id=\"suggest\" role=\"listbox\" aria-label=\"Подсказки\" hidden></div>");
     out.push_str("<div class=\"keys\" id=\"keys\">");
     let keys: [(&str, String, &str); 3] = [
         ("tab", icon(s::KEYBOARD_TAB), " accent wide"),
@@ -840,6 +842,56 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
         );
     }
     out.push_str("</div></div></section>");
+    out
+}
+
+/// At most this many chips in the strip (an empty prefix after `Enum.`
+/// matches hundreds; typing narrows it).
+const SUGGESTION_CHIPS: usize = 120;
+
+/// The autocomplete strip above the key row: one chip per suggestion,
+/// the typed part of each in bold; `selected` is what Tab takes.
+pub fn suggestions(completion: &Completion, selected: usize) -> String {
+    let mut out = String::new();
+    let prefix_length = completion.prefix.len();
+    for (index, item) in completion.items.iter().take(SUGGESTION_CHIPS).enumerate() {
+        let (icon_path, class) = match item.kind {
+            SuggestionKind::Keyword => (s::K_KEYWORD, "kw"),
+            SuggestionKind::Variable => (s::K_VARIABLE, "var"),
+            SuggestionKind::Library => (s::K_LIBRARY, "lib"),
+            SuggestionKind::Function => (s::K_FUNCTION, "fn"),
+            SuggestionKind::Property => (s::K_PROPERTY, "prop"),
+            SuggestionKind::Event => (s::K_EVENT, "ev"),
+            SuggestionKind::Class => (s::K_CLASS, "cls"),
+            SuggestionKind::Enum => (s::K_ENUM, "enum"),
+        };
+        let label = &item.label;
+        let matched = prefix_length > 0
+            && label.len() >= prefix_length
+            && label.is_char_boundary(prefix_length)
+            && label[..prefix_length].eq_ignore_ascii_case(&completion.prefix);
+        let label_html = if matched {
+            format!(
+                "<b>{}</b>{}",
+                esc(&label[..prefix_length]),
+                esc(&label[prefix_length..])
+            )
+        } else {
+            esc(label)
+        };
+        let detail = if item.detail.is_empty() {
+            String::new()
+        } else {
+            format!("<span class=\"sd\">{}</span>", esc(&item.detail))
+        };
+        let _ = write!(
+            out,
+            "<button class=\"sg k-{class}{}\" data-act=\"complete\" data-i=\"{index}\" role=\"option\" title=\"{}\">{}<span class=\"sl\">{label_html}</span>{detail}</button>",
+            if index == selected { " on" } else { "" },
+            esc(format!("{label} {}", item.detail).trim_end()),
+            svg(icon_path, "i sk")
+        );
+    }
     out
 }
 
