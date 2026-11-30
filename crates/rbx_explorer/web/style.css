@@ -1,5 +1,5 @@
 /*
- * RBX Explorer: Material 3 (Material You) in a calm sage green.
+ * RobloxExplorer: Material 3 (Material You) in a calm sage green.
  *
  * The colour roles are a tonal-spot scheme generated from a muted green seed
  * (Material Theme Builder's algorithm), light and dark. Nothing here is a
@@ -631,3 +631,37 @@ details.card.more b { color: var(--on-surface); font-weight: 500; }
 details.card.more .btn.text { margin-left: -12px; }
 details.card.more .actions-row { justify-content: flex-start; }
 details.card.more .field .lbl { background: var(--surface-container-low); }
+
+/* ---- settings ---- */
+.settings { padding: 8px 16px calc(24px + var(--inset-bottom)); display: flex; flex-direction: column; gap: 12px; }
+.settings .section-title { display: flex; align-items: center; gap: 8px; margin: 12px 0 -4px; }
+.settings .section-title svg { width: 20px; height: 20px; }
+.settings .li.opt { min-height: 56px; font-size: 16px; color: var(--on-surface); }
+.card.pad { background: var(--surface-container-low); border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.seg { display: flex; border: 1px solid var(--outline); border-radius: 20px; overflow: hidden; height: 40px; }
+.seg-btn { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 14px; font-weight: 500; color: var(--on-surface); min-width: 0; padding: 0 8px; white-space: nowrap; }
+.seg-btn + .seg-btn { border-left: 1px solid var(--outline); }
+.seg-btn svg { width: 18px; height: 18px; }
+.seg-btn.on { background: var(--secondary-container); color: var(--on-secondary-container); }
+.swatches { display: flex; flex-wrap: wrap; gap: 12px; }
+.swatch { width: 44px; height: 44px; border-radius: 22px; background: var(--sw); display: grid; place-items: center; color: #fff; position: relative; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08); transition: border-radius 200ms var(--ease); }
+.swatch.on { border-radius: 14px; outline: 2px solid var(--on-surface); outline-offset: 2px; }
+.swatch svg { width: 22px; height: 22px; }
+.swatch.custom { background: conic-gradient(from 90deg, #f44, #fd4, #4d4, #4dd, #44f, #d4d, #f44); cursor: pointer; }
+.swatch.custom svg { color: #fff; filter: drop-shadow(0 1px 1px rgba(0,0,0,.5)); }
+.swatch.custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+.code-sample { margin: 0; padding: 12px 14px; border-radius: 12px; background: var(--code-bg); color: var(--syn-text); font: var(--code-size)/var(--code-line-height) var(--font-mono); overflow-x: auto; tab-size: 4; border: 1px solid var(--outline-variant); }
+.tokens { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.token { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 8px 4px 4px; border-radius: 12px; font-size: 14px; color: var(--on-surface); background: var(--surface-container); cursor: pointer; }
+.token input { width: 32px; height: 32px; border: none; border-radius: 8px; padding: 0; background: none; flex: none; cursor: pointer; }
+.token input::-webkit-color-swatch-wrapper { padding: 0; }
+.token input::-webkit-color-swatch { border: 1px solid var(--outline-variant); border-radius: 8px; }
+.token.changed span::after { content: " •"; color: var(--primary); }
+.settings .actions-row { justify-content: center; margin-top: 8px; }
+.center { text-align: center; }
+@media (min-width: 720px) {
+  .settings { max-width: 720px; margin: 0 auto; width: 100%; }
+}
+[data-theme="dark"] .swatch:not(.custom) { color: #111; }
+.headline.brand { display: flex; align-items: center; gap: 12px; }
+.headline.brand .logo { width: 36px; height: 36px; flex: none; }

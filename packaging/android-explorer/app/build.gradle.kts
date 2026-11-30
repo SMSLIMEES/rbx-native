@@ -1,4 +1,4 @@
-// RBX Explorer on Android: one module, no dependencies. The app is the
+// RobloxExplorer on Android: one module, no dependencies. The app is the
 // wasm build of `crates/rbx_explorer` (see `scripts/build-explorer.sh`) in a
 // WebView; `syncWebAssets` copies the page into the APK's assets, and
 // `MainActivity` serves it from an intercepted https origin.
@@ -42,7 +42,7 @@ android {
         // equal or lower versionCode). Local builds stay at 1.
         val build = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
         versionCode = build
-        versionName = "0.2.$build"
+        versionName = "0.3.$build"
     }
 
     buildTypes {

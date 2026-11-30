@@ -25,6 +25,7 @@ use crate::complete::{api::Api, complete_in, Completion, World};
 use crate::document::{script_kind, Document, Format, Kind, ScriptKind};
 use crate::explorer::{all_scripts, path_names, Explorer};
 use crate::history::History;
+use crate::i18n::Lang;
 use crate::icons::symbols as s;
 use crate::props::plural;
 use crate::ui::{self, Recent, Tab, ROW_HEIGHT};
@@ -42,6 +43,13 @@ extern "C" {
     fn open_recent(id: &str);
     #[wasm_bindgen(js_namespace = rbxHost, js_name = setBars)]
     fn set_bars(dark: bool);
+    /// Tells the host app the interface language (`ru`/`en`) for its own
+    /// dialogs and messages.
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = setLang)]
+    fn host_set_lang(code: &str);
+    /// Whether the page runs inside a host app (Android, Windows).
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = isApp)]
+    fn host_is_app() -> bool;
     #[wasm_bindgen(js_namespace = rbxHost)]
     fn copy(text: &str);
     #[wasm_bindgen(js_namespace = rbxHost)]
@@ -86,6 +94,7 @@ enum Screen {
     Loading,
     Doc,
     Editor,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +173,10 @@ struct App {
     move_ref: Option<Ref>,
     /// The tree row being dragged (desktop drag and drop).
     drag_ref: Option<Ref>,
+    /// Custom interface and editor colours.
+    look: crate::settings::Look,
+    /// The screen the settings were opened from.
+    settings_from: Screen,
 }
 
 thread_local! {
@@ -227,7 +240,22 @@ pub fn start() {
         insert_parent: None,
         move_ref: None,
         drag_ref: None,
+        look: crate::settings::Look::parse(&dom::storage_get("look").unwrap_or_default()),
+        settings_from: Screen::Home,
     };
+    // The language: the one picked in settings, else the page's guess from
+    // the system (index.html sets `<html lang>` before the module loads).
+    let lang = dom::storage_get("lang")
+        .and_then(|code| Lang::from_code(&code))
+        .or_else(|| {
+            dom::document()
+                .document_element()
+                .and_then(|root| root.get_attribute("lang"))
+                .and_then(|code| Lang::from_code(&code))
+        })
+        .unwrap_or(Lang::Ru);
+    crate::i18n::set_lang(lang);
+    host_set_lang(lang.code());
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     ui::set_draggable(
         dom::window()
@@ -297,12 +325,15 @@ pub fn rbx_open_failed(message: String) {
         if from_cloud {
             app.show_dialog(&ui::dialog(
                 Some(s::CLOUD_OFF),
-                "Не удалось скачать плейс",
+                tr!("Не удалось скачать плейс", "Couldn't download the place"),
                 &ui::esc(&message),
-                &[("dismiss", "Понятно", "text")],
+                &[("dismiss", tr!("Понятно", "OK"), "text")],
             ));
         } else {
-            app.snack(&format!("Не удалось открыть файл: {message}"));
+            app.snack(&trf!(
+                "Не удалось открыть файл: {message}",
+                "Couldn't open the file: {message}"
+            ));
         }
     });
 }
@@ -615,7 +646,151 @@ impl App {
             Screen::Loading => {}
             Screen::Doc => self.render_doc(),
             Screen::Editor => self.render_editor(),
+            Screen::Settings => {
+                let theme = match self.theme {
+                    Theme::System => "system",
+                    Theme::Light => "light",
+                    Theme::Dark => "dark",
+                };
+                let html = crate::settings::screen(&crate::settings::Prefs {
+                    lang: crate::i18n::lang(),
+                    theme,
+                    dark: self.is_dark(),
+                    look: &self.look,
+                    host: host_is_app(),
+                });
+                self.set_screen(&html);
+            }
         }
+    }
+
+    fn is_dark(&self) -> bool {
+        match self.theme {
+            Theme::Dark => true,
+            Theme::Light => false,
+            Theme::System => dom::window()
+                .match_media("(prefers-color-scheme: dark)")
+                .ok()
+                .flatten()
+                .is_some_and(|query| query.matches()),
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.close_overlay();
+        if self.screen != Screen::Settings {
+            if self.screen == Screen::Doc {
+                if let Some(tree) = dom::html_by_id("tree") {
+                    self.tree_scroll = tree.scroll_top();
+                }
+            }
+            self.settings_from = self.screen;
+        }
+        self.screen = Screen::Settings;
+        self.render();
+    }
+
+    fn close_settings(&mut self) {
+        self.screen = match self.settings_from {
+            Screen::Doc if self.document.is_some() => Screen::Doc,
+            _ => Screen::Home,
+        };
+        self.render();
+    }
+
+    /// Stores the look and puts its CSS in the page.
+    fn save_look(&self) {
+        let css = self.look.css();
+        dom::storage_set("look", &self.look.serialize());
+        dom::storage_set("look-css", &css);
+        if let Some(style) = dom::by_id("look-css") {
+            style.set_text_content(Some(&css));
+        }
+        set_bars(self.is_dark());
+    }
+
+    /// The settings screen's buttons.
+    fn settings_act(&mut self, act: &str, key: &str) -> bool {
+        use crate::settings::{parse_hex, Syntax};
+        match act {
+            "settings" => self.open_settings(),
+            "settings-back" => self.close_settings(),
+            "set-lang" => {
+                let Some(lang) = Lang::from_code(key) else {
+                    return true;
+                };
+                crate::i18n::set_lang(lang);
+                dom::storage_set("lang", lang.code());
+                if let Some(root) = dom::document().document_element() {
+                    let _ = root.set_attribute("lang", lang.code());
+                }
+                host_set_lang(lang.code());
+                self.render();
+            }
+            "set-theme" => {
+                self.theme = match key {
+                    "light" => Theme::Light,
+                    "dark" => Theme::Dark,
+                    _ => Theme::System,
+                };
+                dom::storage_set("theme", key);
+                self.apply_theme();
+                self.render();
+            }
+            "set-accent" => {
+                self.look.accent = parse_hex(key);
+                self.save_look();
+                self.render();
+            }
+            "set-syntax" => {
+                self.look.syntax = Syntax::from_key(key).unwrap_or(Syntax::Theme);
+                self.look.overrides.clear();
+                self.save_look();
+                self.render();
+            }
+            "set-reset" => {
+                self.look = crate::settings::Look::default();
+                self.save_look();
+                self.render();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A colour picker on the settings screen moved: recolour live, without
+    /// redrawing the screen under the open picker.
+    fn settings_input(&mut self, id: &str) {
+        let Some(value) = dom::input(id).map(|input| input.value()) else {
+            return;
+        };
+        let Some(rgb) = crate::settings::parse_hex(&value) else {
+            return;
+        };
+        if id == "set-accent" {
+            self.look.accent = Some(rgb);
+            if let Some(app) = dom::by_id("app") {
+                if let Ok(Some(on)) = app.query_selector(".swatch.on") {
+                    let _ = on.class_list().remove_1("on");
+                }
+                if let Ok(Some(custom)) = app.query_selector(".swatch.custom") {
+                    let _ = custom.class_list().add_1("on");
+                }
+            }
+        } else if let Some(token) = id.strip_prefix("set-syn-") {
+            let Some(key) = crate::settings::TOKENS
+                .iter()
+                .map(|t| t.1)
+                .find(|key| *key == token)
+            else {
+                return;
+            };
+            self.look.set_override(key, Some(rgb));
+            if let Some(label) = dom::input(id).and_then(|input| input.parent_element()) {
+                let _ = label.class_list().add_1("changed");
+            }
+        }
+        self.save_look();
     }
 
     fn theme_icon(&self) -> &'static str {
@@ -649,16 +824,16 @@ impl App {
             Theme::Dark => Theme::System,
         };
         let (key, label) = match self.theme {
-            Theme::System => ("system", "как в системе"),
-            Theme::Light => ("light", "светлая"),
-            Theme::Dark => ("dark", "тёмная"),
+            Theme::System => ("system", tr!("как в системе", "system")),
+            Theme::Light => ("light", tr!("светлая", "light")),
+            Theme::Dark => ("dark", tr!("тёмная", "dark")),
         };
         dom::storage_set("theme", key);
         self.apply_theme();
         if self.screen == Screen::Home {
             self.render();
         }
-        self.snack(&format!("Тема: {label}"));
+        self.snack(&trf!("Тема: {label}", "Theme: {label}"));
     }
 
     // ---- opening & saving ----------------------------------------------
@@ -695,13 +870,12 @@ impl App {
                 self.render();
                 self.show_dialog(&ui::dialog(
                     Some(s::ERROR),
-                    "Не удалось открыть",
-                    &format!(
-                        "«{}» не похож на место или модель Roblox.<br><br><span style=\"font-family:var(--font-mono);font-size:12px\">{}</span>",
+                    tr!("Не удалось открыть", "Couldn't open"),
+                    &trf!("«{}» не похож на место или модель Roblox.<br><br><span style=\"font-family:var(--font-mono);font-size:12px\">{}</span>", "“{}” doesn't look like a Roblox place or model.<br><br><span style=\"font-family:var(--font-mono);font-size:12px\">{}</span>",
                         ui::esc(name),
                         ui::esc(&err)
                     ),
-                    &[("dismiss", "Понятно", "text")],
+                    &[("dismiss", tr!("Понятно", "OK"), "text")],
                 ));
                 false
             }
@@ -749,7 +923,7 @@ impl App {
                 self.pending_save = Some((name.clone(), format, bytes.len(), after));
                 save(&name, &bytes, overwrite);
             }
-            Err(err) => self.snack(&format!("Не удалось сохранить: {err}")),
+            Err(err) => self.snack(&trf!("Не удалось сохранить: {err}", "Couldn't save: {err}")),
         }
     }
 
@@ -759,7 +933,7 @@ impl App {
         };
         if !ok {
             if !message.is_empty() {
-                self.snack(&format!("Не сохранено: {message}"));
+                self.snack(&trf!("Не сохранено: {message}", "Not saved: {message}"));
             }
             return;
         }
@@ -771,7 +945,13 @@ impl App {
         };
         // A copy saved to a file is that file now, not the Roblox place.
         self.cloud_target = None;
-        self.mark_saved(&name, format, length, after, &format!("Сохранено: {name}"));
+        self.mark_saved(
+            &name,
+            format,
+            length,
+            after,
+            &trf!("Сохранено: {name}", "Saved: {name}"),
+        );
     }
 
     /// After any successful save: the document is clean as of `name`.
@@ -826,11 +1006,17 @@ impl App {
             return;
         };
         if self.pending_cloud.is_some() {
-            self.snack("Уже отправляю — подождите");
+            self.snack(tr!(
+                "Уже отправляю — подождите",
+                "Already uploading — please wait"
+            ));
             return;
         }
         if document.kind() == Kind::Model {
-            self.snack("Модель нельзя сохранить как плейс");
+            self.snack(tr!(
+                "Модель нельзя сохранить как плейс",
+                "A model can't be saved as a place"
+            ));
             return;
         }
         let format = document.format();
@@ -839,13 +1025,16 @@ impl App {
                 self.pending_cloud = Some((format, bytes.len(), publish, after));
                 let (universe, place) = (target.universe.clone(), target.place.clone());
                 self.snack(if publish {
-                    "Публикую в Roblox…"
+                    tr!("Публикую в Roblox…", "Publishing to Roblox…")
                 } else {
-                    "Сохраняю в Roblox…"
+                    tr!("Сохраняю в Roblox…", "Saving to Roblox…")
                 });
                 cloud_upload(&universe, &place, &bytes, format == Format::Xml, publish);
             }
-            Err(err) => self.snack(&format!("Не удалось собрать файл: {err}")),
+            Err(err) => self.snack(&trf!(
+                "Не удалось собрать файл: {err}",
+                "Couldn't build the file: {err}"
+            )),
         }
     }
 
@@ -862,15 +1051,14 @@ impl App {
             self.show_dialog(&ui::dialog(
                 Some(s::CLOUD_OFF),
                 if publish {
-                    "Не удалось опубликовать"
+                    tr!("Не удалось опубликовать", "Couldn't publish")
                 } else {
-                    "Не удалось сохранить в Roblox"
+                    tr!("Не удалось сохранить в Roblox", "Couldn't save to Roblox")
                 },
-                &format!(
-                    "{}<br><br>Правки остались в приложении — можно попробовать ещё раз или сохранить копию в файл.",
+                &trf!("{}<br><br>Правки остались в приложении — можно попробовать ещё раз или сохранить копию в файл.", "{}<br><br>Your edits are still in the app — try again or save a copy to a file.",
                     ui::esc(message)
                 ),
-                &[("dismiss", "Понятно", "text"), ("save-as", "Сохранить копию", "text")],
+                &[("dismiss", tr!("Понятно", "OK"), "text"), ("save-as", tr!("Сохранить копию", "Save a copy"), "text")],
             ));
             return;
         }
@@ -880,12 +1068,12 @@ impl App {
             .map(|document| document.name().to_string())
             .unwrap_or_default();
         let what = if publish {
-            "Опубликовано"
+            tr!("Опубликовано", "Published")
         } else {
-            "Сохранено в Roblox"
+            tr!("Сохранено в Roblox", "Saved to Roblox")
         };
         let message = if version > 0.0 {
-            format!("{what} · версия {version}")
+            trf!("{what} · версия {version}", "{what} · version {version}")
         } else {
             what.to_string()
         };
@@ -912,9 +1100,9 @@ impl App {
     fn add_place_dialog(&mut self) {
         self.show_dialog(&ui::dialog(
             Some(s::ADD),
-            "Добавить плейс",
-            "<div style=\"margin-bottom:16px\">ID плейса или ссылка на игру — например, <span style=\"font-family:var(--font-mono)\">roblox.com/games/123456789</span>.</div><label class=\"field\"><input id=\"cloud-place\" type=\"text\" inputmode=\"url\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"123456789\"><span class=\"lbl\">Плейс</span></label>",
-            &[("dismiss", "Отмена", "text"), ("cloud-add-ok", "Добавить", "text")],
+            tr!("Добавить плейс", "Add a place"),
+            tr!("<div style=\"margin-bottom:16px\">ID плейса или ссылка на игру — например, <span style=\"font-family:var(--font-mono)\">roblox.com/games/123456789</span>.</div><label class=\"field\"><input id=\"cloud-place\" type=\"text\" inputmode=\"url\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"123456789\"><span class=\"lbl\">Плейс</span></label>", "<div style=\"margin-bottom:16px\">A place ID or a game link — for example, <span style=\"font-family:var(--font-mono)\">roblox.com/games/123456789</span>.</div><label class=\"field\"><input id=\"cloud-place\" type=\"text\" inputmode=\"url\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"123456789\"><span class=\"lbl\">Place</span></label>"),
+            &[("dismiss", tr!("Отмена", "Cancel"), "text"), ("cloud-add-ok", tr!("Добавить", "Add"), "text")],
         ));
         if let Some(input) = dom::input("cloud-place") {
             let _ = input.focus();
@@ -928,7 +1116,10 @@ impl App {
         self.close_overlay();
         match place_id_from(&text) {
             Some(place) => cloud_add_place(&place),
-            None => self.snack("Не вижу ID плейса — нужны цифры"),
+            None => self.snack(tr!(
+                "Не вижу ID плейса — нужны цифры",
+                "No place ID found — digits are needed"
+            )),
         }
     }
 
@@ -959,24 +1150,33 @@ impl App {
         }
         let count = document.edited_count();
         let what = match (count, document.structure_dirty()) {
-            (0, _) => "Объекты изменены".to_string(),
-            (count, false) => format!(
+            (0, _) => tr!("Объекты изменены", "Objects changed").to_string(),
+            (count, false) => trf!(
                 "Изменено: {}",
+                "Changed: {}",
                 plural(count, "скрипт", "скрипта", "скриптов")
             ),
-            (count, true) => format!(
+            (count, true) => trf!(
                 "Изменены объекты и {}",
+                "Changed objects and {}",
                 plural(count, "скрипт", "скрипта", "скриптов")
             ),
         };
         self.show_dialog(&ui::dialog(
             Some(s::SAVE),
-            "Сохранить изменения?",
-            &format!("{what}. Если закрыть без сохранения, правки пропадут."),
+            tr!("Сохранить изменения?", "Save changes?"),
+            &trf!(
+                "{what}. Если закрыть без сохранения, правки пропадут.",
+                "{what}. If you close without saving, the edits will be lost."
+            ),
             &[
-                ("dismiss", "Отмена", "text"),
-                ("discard-close", "Не сохранять", "text danger"),
-                ("save-close", "Сохранить", "filled"),
+                ("dismiss", tr!("Отмена", "Cancel"), "text"),
+                (
+                    "discard-close",
+                    tr!("Не сохранять", "Don't save"),
+                    "text danger",
+                ),
+                ("save-close", tr!("Сохранить", "Save"), "filled"),
             ],
         ));
     }
@@ -1426,11 +1626,10 @@ impl App {
         let lines = self.editor.as_ref().map_or(1, Editor::line_count);
         self.show_dialog(&ui::dialog(
             None,
-            "Перейти к строке",
-            &format!(
-                "<label class=\"field\"><input id=\"goto\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"{lines}\" placeholder=\"1 – {lines}\"><span class=\"lbl\">Номер строки</span></label>"
+            tr!("Перейти к строке", "Go to line"),
+            &trf!("<label class=\"field\"><input id=\"goto\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"{lines}\" placeholder=\"1 – {lines}\"><span class=\"lbl\">Номер строки</span></label>", "<label class=\"field\"><input id=\"goto\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"{lines}\" placeholder=\"1 – {lines}\"><span class=\"lbl\">Line number</span></label>"
             ),
-            &[("dismiss", "Отмена", "text"), ("goto-ok", "Перейти", "text")],
+            &[("dismiss", tr!("Отмена", "Cancel"), "text"), ("goto-ok", tr!("Перейти", "Go"), "text")],
         ));
         if let Some(input) = dom::input("goto") {
             let _ = input.focus();
@@ -1463,7 +1662,7 @@ impl App {
             document.set_source(editor.referent, &editor.text);
             dom::set_hidden("ed-dirty", true);
             self.update_editor_buttons();
-            self.snack("Изменения скрипта отменены");
+            self.snack(tr!("Изменения скрипта отменены", "Script changes reverted"));
         }
     }
 
@@ -1497,7 +1696,7 @@ impl App {
                     .unwrap_or_default();
                 self.accounts_before = self.cloud.accounts.len();
                 if key.is_empty() {
-                    self.snack("Сначала вставьте API-ключ");
+                    self.snack(tr!("Сначала вставьте API-ключ", "Paste an API key first"));
                     if let Some(input) = dom::input("cloud-key") {
                         let _ = input.focus();
                     }
@@ -1513,11 +1712,11 @@ impl App {
                 cloud_refresh();
             }
             "cloud-menu" => self.show_menu(&[
-                Some(("cloud-add", s::ADD, "Открыть плейс по ID", "")),
-                Some(("cloud-new-account", s::PERSON_ADD, "Добавить аккаунт", "")),
+                Some(("cloud-add", s::ADD, tr!("Открыть плейс по ID", "Open a place by ID"), "")),
+                Some(("cloud-new-account", s::PERSON_ADD, tr!("Добавить аккаунт", "Add account"), "")),
                 Some(("cloud-dashboard", s::OPEN_IN_NEW, "Creator Dashboard", "")),
                 None,
-                Some(("cloud-disconnect", s::LOGOUT, "Выйти из этого аккаунта", "")),
+                Some(("cloud-disconnect", s::LOGOUT, tr!("Выйти из этого аккаунта", "Sign out of this account"), "")),
             ]),
             "cloud-accounts" => {
                 let accounts = self.cloud.accounts.clone();
@@ -1538,15 +1737,15 @@ impl App {
                             },
                             account.label.as_str(),
                             if account.kind == "cookie" {
-                                "вход"
+                                tr!("вход", "sign-in")
                             } else {
-                                "ключ"
+                                tr!("ключ", "key")
                             },
                         ))
                     })
                     .collect();
                 items.push(None);
-                items.push(Some(("cloud-new-account", s::PERSON_ADD, "Добавить аккаунт", "")));
+                items.push(Some(("cloud-new-account", s::PERSON_ADD, tr!("Добавить аккаунт", "Add account"), "")));
                 self.show_menu(&items);
             }
             act if act.starts_with("cloud-switch:") => {
@@ -1577,7 +1776,7 @@ impl App {
                     .map(|input| input.value().trim().to_string())
                     .unwrap_or_default();
                 if cookie.len() < 50 {
-                    self.snack("Вставьте значение cookie .ROBLOSECURITY целиком");
+                    self.snack(tr!("Вставьте значение cookie .ROBLOSECURITY целиком", "Paste the whole .ROBLOSECURITY cookie value"));
                 } else {
                     if let Some(input) = dom::input("cloud-cookie") {
                         let _ = input.blur();
@@ -1613,13 +1812,13 @@ impl App {
             "cloud-add-ok" => self.add_place(),
             "cloud-disconnect" => self.show_dialog(&ui::dialog(
                 Some(s::LOGOUT),
-                "Выйти из аккаунта?",
+                tr!("Выйти из аккаунта?", "Sign out?"),
                 if self.cloud.is_cookie() {
-                    "Сеанс будет удалён с телефона. Другие аккаунты останутся."
+                    tr!("Сеанс будет удалён с телефона. Другие аккаунты останутся.", "The session will be removed from the phone. Other accounts stay.")
                 } else {
-                    "Ключ будет удалён с телефона, другие аккаунты останутся. Сам ключ в Roblox продолжит действовать — отзовите его в Creator Dashboard, если он больше не нужен."
+                    tr!("Ключ будет удалён с телефона, другие аккаунты останутся. Сам ключ в Roblox продолжит действовать — отзовите его в Creator Dashboard, если он больше не нужен.", "The key will be removed from the phone; other accounts stay. The key itself keeps working in Roblox — revoke it in Creator Dashboard if you no longer need it.")
                 },
-                &[("dismiss", "Отмена", "text"), ("cloud-disconnect-ok", "Выйти", "text danger")],
+                &[("dismiss", tr!("Отмена", "Cancel"), "text"), ("cloud-disconnect-ok", tr!("Выйти", "Sign out"), "text danger")],
             )),
             "cloud-disconnect-ok" => {
                 self.close_overlay();
@@ -1645,17 +1844,16 @@ impl App {
                     .unwrap_or_default();
                 self.show_dialog(&ui::dialog(
                     Some(s::PUBLISH),
-                    "Опубликовать?",
-                    &format!(
-                        "«{}» станет новой опубликованной версией: её получат новые серверы игры. Уже запущенные серверы доработают на старой.{}",
+                    tr!("Опубликовать?", "Publish?"),
+                    &trf!("«{}» станет новой опубликованной версией: её получат новые серверы игры. Уже запущенные серверы доработают на старой.{}", "“{}” becomes the new published version: new game servers get it. Running servers finish on the old one.{}",
                         ui::esc(name.trim_end_matches(".rbxl")),
                         if self.cloud_target.as_ref().is_some_and(|t| t.publish_only) {
-                            "<br><br>При входе через roblox.com Roblox сохраняет плейс только публикацией. Чтобы сохранять без публикации, подключите API-ключ."
+                            tr!("<br><br>При входе через roblox.com Roblox сохраняет плейс только публикацией. Чтобы сохранять без публикации, подключите API-ключ.", "<br><br>With a roblox.com sign-in, Roblox saves a place only by publishing. To save without publishing, connect an API key.")
                         } else {
                             ""
                         }
                     ),
-                    &[("dismiss", "Отмена", "text"), ("cloud-publish-ok", "Опубликовать", "filled")],
+                    &[("dismiss", tr!("Отмена", "Cancel"), "text"), ("cloud-publish-ok", tr!("Опубликовать", "Publish"), "filled")],
                 ));
             }
             "cloud-publish-ok" => {
@@ -1671,11 +1869,16 @@ impl App {
                 self.close_overlay();
                 self.cycle_theme();
             }
+            "settings" | "settings-back" | "set-lang" | "set-theme" | "set-accent"
+            | "set-syntax" | "set-reset" => {
+                let key = element.get_attribute("data-key").unwrap_or_default();
+                self.settings_act(act, &key);
+            }
             "about" => self.show_dialog(&ui::dialog(
                 Some(s::ACCOUNT_TREE),
-                "RBX Explorer",
-                "Просмотр мест и моделей Roblox (.rbxl, .rbxm, .rbxlx, .rbxmx): иерархия Explorer, свойства объектов и редактор скриптов Luau с подсветкой.<br><br>Написано на Rust поверх парсеров rbx-native. Иконки — Material Symbols (Apache 2.0).",
-                &[("dismiss", "Закрыть", "text")],
+                "RobloxExplorer",
+                tr!("Просмотр мест и моделей Roblox (.rbxl, .rbxm, .rbxlx, .rbxmx): иерархия Explorer, свойства объектов и редактор скриптов Luau с подсветкой.<br><br>Написано на Rust поверх парсеров rbx-native. Иконки — Material Symbols (Apache 2.0).", "View and edit Roblox places and models (.rbxl, .rbxm, .rbxlx, .rbxmx): the Explorer hierarchy, object properties and a Luau script editor with highlighting.<br><br>Written in Rust on top of the rbx-native parsers. Icons: Material Symbols (Apache 2.0)."),
+                &[("dismiss", tr!("Закрыть", "Close"), "text")],
             )),
             "dismiss" => self.dismiss(),
             "close-sheet" => self.close_overlay(),
@@ -1690,9 +1893,9 @@ impl App {
                 let dirty = self.document.as_ref().is_some_and(Document::is_dirty);
                 if !dirty && (self.writable || self.cloud_target.is_some()) {
                     self.snack(if self.cloud_target.is_some() {
-                        "Изменений нет — плейс уже сохранён в Roblox"
+                        tr!("Изменений нет — плейс уже сохранён в Roblox", "No changes — the place is already saved to Roblox")
                     } else {
-                        "Изменений нет — файл уже сохранён"
+                        tr!("Изменений нет — файл уже сохранён", "No changes — the file is already saved")
                     });
                 } else {
                     self.save(AfterSave::Nothing);
@@ -1706,23 +1909,24 @@ impl App {
                     .as_ref()
                     .is_some_and(|target| !target.publish_only);
                 self.show_menu(&[
-                    can_save.then_some(("cloud-save", s::CLOUD_UPLOAD, "Сохранить в Roblox", "")),
-                    cloud.then_some(("cloud-publish", s::PUBLISH, "Опубликовать", "")),
-                    Some(("save-as", s::SAVE_AS, "Сохранить копию…", "")),
+                    can_save.then_some(("cloud-save", s::CLOUD_UPLOAD, tr!("Сохранить в Roblox", "Save to Roblox"), "")),
+                    cloud.then_some(("cloud-publish", s::PUBLISH, tr!("Опубликовать", "Publish"), "")),
+                    Some(("save-as", s::SAVE_AS, tr!("Сохранить копию…", "Save a copy…"), "")),
                     None,
                     Some((
                         "all-services",
                         if all { s::VISIBILITY_OFF } else { s::VISIBILITY },
                         if all {
-                            "Скрыть служебные"
+                            tr!("Скрыть служебные", "Hide services")
                         } else {
-                            "Показать все службы"
+                            tr!("Показать все службы", "Show all services")
                         },
                         "",
                     )),
-                    Some(("theme", s::CONTRAST, "Сменить тему", "")),
+                    Some(("theme", s::CONTRAST, tr!("Сменить тему", "Change theme"), "")),
+                    Some(("settings", s::SETTINGS, tr!("Настройки", "Settings"), "")),
                     None,
-                    Some(("close-doc", s::CLOSE, "Закрыть файл", "")),
+                    Some(("close-doc", s::CLOSE, tr!("Закрыть файл", "Close file"), "")),
                 ]);
             }
             "save-as" => {
@@ -1832,7 +2036,7 @@ impl App {
                         text = path.join(".");
                     }
                     copy(&text);
-                    self.snack("Путь скопирован");
+                    self.snack(tr!("Путь скопирован", "Path copied"));
                 }
             }
             "close-editor" => self.close_editor(),
@@ -1874,8 +2078,7 @@ impl App {
                     } else {
                         let count = editor.replace_every(&with);
                         self.after_edit();
-                        self.snack(&format!(
-                            "Заменено: {}",
+                        self.snack(&trf!("Заменено: {}", "Replaced: {}",
                             plural(count, "совпадение", "совпадения", "совпадений")
                         ));
                         return;
@@ -1921,37 +2124,37 @@ impl App {
                     self.hide_completion();
                 }
                 self.snack(if self.complete_on {
-                    "Автодополнение включено"
+                    tr!("Автодополнение включено", "Autocomplete on")
                 } else {
-                    "Автодополнение выключено"
+                    tr!("Автодополнение выключено", "Autocomplete off")
                 });
             }
             "editor-menu" => {
                 let size = self.font_size;
                 let size_label = format!("{size} px");
                 let mut items = vec![
-                    Some(("goto", s::FORMAT_LIST_NUMBERED, "Перейти к строке…", "")),
-                    Some(("font-up", s::TEXT_INCREASE, "Крупнее", &size_label)),
-                    Some(("font-down", s::TEXT_DECREASE, "Мельче", "")),
+                    Some(("goto", s::FORMAT_LIST_NUMBERED, tr!("Перейти к строке…", "Go to line…"), "")),
+                    Some(("font-up", s::TEXT_INCREASE, tr!("Крупнее", "Larger"), &size_label)),
+                    Some(("font-down", s::TEXT_DECREASE, tr!("Мельче", "Smaller"), "")),
                     Some((
                         "complete-toggle",
                         s::MATCH_WORD,
-                        "Автодополнение",
-                        if self.complete_on { "Вкл" } else { "Выкл" },
+                        tr!("Автодополнение", "Autocomplete"),
+                        if self.complete_on { tr!("Вкл", "On") } else { tr!("Выкл", "Off") },
                     )),
                     None,
-                    Some(("editor-info", s::INFO, "Свойства скрипта", "")),
-                    Some(("editor-reveal", s::ACCOUNT_TREE, "Показать в дереве", "")),
-                    Some(("revert", s::RESTART, "Отменить все правки", "")),
+                    Some(("editor-info", s::INFO, tr!("Свойства скрипта", "Script properties"), "")),
+                    Some(("editor-reveal", s::ACCOUNT_TREE, tr!("Показать в дереве", "Show in tree"), "")),
+                    Some(("revert", s::RESTART, tr!("Отменить все правки", "Revert all edits"), "")),
                     None,
                 ];
                 if let Some(target) = self.cloud_target.as_ref() {
                     if !target.publish_only {
-                        items.push(Some(("cloud-save", s::CLOUD_UPLOAD, "Сохранить в Roblox", "")));
+                        items.push(Some(("cloud-save", s::CLOUD_UPLOAD, tr!("Сохранить в Roblox", "Save to Roblox"), "")));
                     }
-                    items.push(Some(("cloud-publish", s::PUBLISH, "Опубликовать", "")));
+                    items.push(Some(("cloud-publish", s::PUBLISH, tr!("Опубликовать", "Publish"), "")));
                 } else {
-                    items.push(Some(("save", s::SAVE, "Сохранить файл", "")));
+                    items.push(Some(("save", s::SAVE, tr!("Сохранить файл", "Save file"), "")));
                 }
                 self.show_menu(&items);
             }
@@ -1961,7 +2164,7 @@ impl App {
                 self.close_overlay();
                 let step = if act == "font-up" { 1.0 } else { -1.0 };
                 self.set_font_size(self.font_size + step);
-                self.snack(&format!("Размер кода: {} px", self.font_size));
+                self.snack(&trf!("Размер кода: {} px", "Code size: {} px", self.font_size));
             }
             "editor-info" => {
                 self.close_overlay();
@@ -1982,13 +2185,13 @@ impl App {
                 if edited {
                     self.show_dialog(&ui::dialog(
                         Some(s::RESTART),
-                        "Отменить все правки?",
-                        "Скрипт вернётся к тексту из файла. Это действие тоже можно отменить кнопкой «Отменить».",
-                        &[("dismiss", "Нет", "text"), ("revert-ok", "Отменить правки", "text danger")],
+                        tr!("Отменить все правки?", "Revert all edits?"),
+                        tr!("Скрипт вернётся к тексту из файла. Это действие тоже можно отменить кнопкой «Отменить».", "The script returns to the text from the file. This can be undone with “Undo” too."),
+                        &[("dismiss", tr!("Нет", "No"), "text"), ("revert-ok", tr!("Отменить правки", "Revert edits"), "text danger")],
                     ));
                 } else {
                     self.close_overlay();
-                    self.snack("Скрипт не изменён");
+                    self.snack(tr!("Скрипт не изменён", "The script is unchanged"));
                 }
             }
             "revert-ok" => self.revert_script(),
@@ -2012,7 +2215,7 @@ impl App {
             option(
                 "fmt-binary",
                 self.save_as_format == Format::Binary,
-                "Бинарный",
+                tr!("Бинарный", "Binary"),
                 document.suggested_name(Format::Binary)
             ),
             option(
@@ -2024,16 +2227,20 @@ impl App {
         );
         self.show_dialog(&ui::dialog(
             Some(s::SAVE_AS),
-            "Сохранить копию",
+            tr!("Сохранить копию", "Save a copy"),
             &body,
             &[
-                ("dismiss", "Отмена", "text"),
-                ("save-as-ok", "Сохранить", "text"),
+                ("dismiss", tr!("Отмена", "Cancel"), "text"),
+                ("save-as-ok", tr!("Сохранить", "Save"), "text"),
             ],
         ));
     }
 
     fn on_input(&mut self, id: &str) {
+        if id.starts_with("set-") {
+            self.settings_input(id);
+            return;
+        }
         match id {
             "q" => {
                 let value = dom::input("q")
@@ -2074,7 +2281,10 @@ impl App {
                     .map(|input| input.value())
                     .unwrap_or_default();
                 if let (Some(document), Some(referent)) = (self.document.as_ref(), self.move_ref) {
-                    dom::set_html("mlist", &crate::edit_ui::move_list(document, referent, &value));
+                    dom::set_html(
+                        "mlist",
+                        &crate::edit_ui::move_list(document, referent, &value),
+                    );
                 }
             }
             "pc" => self.color_picked(),
@@ -2105,8 +2315,10 @@ impl App {
             return true;
         }
         // Undo and redo of object edits, outside text fields.
-        let in_field = matches!(id, "q" | "iq" | "mq" | "tx" | "pn" | "pc" | "ta" | "fq" | "rq")
-            || id.starts_with("pf")
+        let in_field = matches!(
+            id,
+            "q" | "iq" | "mq" | "tx" | "pn" | "pc" | "ta" | "fq" | "rq"
+        ) || id.starts_with("pf")
             || id.starts_with("set-");
         if ctrl && self.screen == Screen::Doc && !in_field {
             let lower = name.to_lowercase();
@@ -2147,8 +2359,11 @@ impl App {
             }
         }
         if name == "Enter" && id == "mq" {
-            let first = dom::by_id("mlist")
-                .and_then(|list| list.query_selector("[data-key]:not([disabled])").ok().flatten());
+            let first = dom::by_id("mlist").and_then(|list| {
+                list.query_selector("[data-key]:not([disabled])")
+                    .ok()
+                    .flatten()
+            });
             if let Some(button) = first {
                 self.act("move-to", &button);
             }
@@ -2295,6 +2510,10 @@ impl App {
                 self.render();
                 true
             }
+            Screen::Settings => {
+                self.close_settings();
+                true
+            }
             Screen::Loading => true,
             Screen::Home => {
                 exit();
@@ -2330,17 +2549,17 @@ fn parse_recents(json: &str) -> Vec<Recent> {
             let format = if name.to_ascii_lowercase().ends_with('x') {
                 "XML"
             } else {
-                "бинарный"
+                tr!("бинарный", "binary")
             };
             let kind = if name.to_ascii_lowercase().contains(".rbxl") {
-                "Место"
+                tr!("Место", "Place")
             } else {
-                "Модель"
+                tr!("Модель", "Model")
             };
             let when = if time >= today {
-                "Сегодня".to_string()
+                tr!("Сегодня", "Today").to_string()
             } else if time >= today - 86_400_000.0 {
-                "Вчера".to_string()
+                tr!("Вчера", "Yesterday").to_string()
             } else {
                 let date = js_sys::Date::new(&JsValue::from_f64(time));
                 format!("{:02}.{:02}", date.get_date(), date.get_month() + 1)

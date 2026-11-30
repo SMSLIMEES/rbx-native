@@ -34,17 +34,18 @@ class LoginActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        L.load(this)
         val dp = { value: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt() }
 
         val title = TextView(this).apply {
-            text = "Вход в Roblox"
+            text = L.t("Вход в Roblox", "Roblox sign-in")
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#181d17"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val cancel = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
-            text = "Отмена"
+            text = L.t("Отмена", "Cancel")
             setOnClickListener { finishWith(null) }
         }
         val bar = LinearLayout(this).apply {

@@ -58,14 +58,14 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         if (response.code != 200) {
             throw CloudError(
                 when (response.code) {
-                    401, 403 -> "Roblox не принял вход: сеанс закончился или cookie скопирован не целиком. Войдите снова."
+                    401, 403 -> L.t("Roblox не принял вход: сеанс закончился или cookie скопирован не целиком. Войдите снова.", "Roblox didn't accept the sign-in: the session ended or the cookie wasn't copied in full. Sign in again.")
                     else -> failure(response)
                 },
             )
         }
         val json = response.json()
         val id = json.opt("id")?.toString().orEmpty()
-        if (id.isEmpty() || id == "null") throw CloudError("Roblox не сообщил, чей это аккаунт.")
+        if (id.isEmpty() || id == "null") throw CloudError(L.t("Roblox не сообщил, чей это аккаунт.", "Roblox didn't say whose account this is."))
         return User(id, json.optString("name"), json.optString("displayName"))
     }
 
@@ -85,7 +85,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
                 if (cursor.isEmpty()) "" else "&Cursor=" + URLEncoder.encode(cursor, "UTF-8")
             val response = request("GET", url)
             if (response.code != 200) {
-                if (pages == 1) throw CloudError("Не удалось получить список игр (${response.code})${detail(response)}.")
+                if (pages == 1) throw CloudError(L.t("Не удалось получить список игр (${response.code})${detail(response)}.", "Couldn't get the list of games (${response.code})${detail(response)}."))
                 break
             }
             val json = response.json()
@@ -116,7 +116,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
                 if (cursor.isEmpty()) "" else "&cursor=" + URLEncoder.encode(cursor, "UTF-8")
             val response = request("GET", url)
             if (response.code != 200) {
-                if (pages == 1) throw CloudError("Не удалось получить список игр (${response.code})${detail(response)}.")
+                if (pages == 1) throw CloudError(L.t("Не удалось получить список игр (${response.code})${detail(response)}.", "Couldn't get the list of games (${response.code})${detail(response)}."))
                 break
             }
             val json = response.json()
@@ -156,15 +156,15 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         if (response.code != 200) {
             throw CloudError(
                 when (response.code) {
-                    400, 401, 404 -> "Roblox не принял ключ. Проверьте, что он скопирован целиком."
-                    403 -> "Roblox не пускает с этим ключом${detail(response)}. Если у ключа ограничены IP-адреса, снимите ограничение."
+                    400, 401, 404 -> L.t("Roblox не принял ключ. Проверьте, что он скопирован целиком.", "Roblox didn't accept the key. Check that it was copied in full.")
+                    403 -> L.t("Roblox не пускает с этим ключом${detail(response)}. Если у ключа ограничены IP-адреса, снимите ограничение.", "Roblox refuses this key${detail(response)}. If the key is limited to IP addresses, lift the limit.")
                     else -> failure(response)
                 },
             )
         }
         val json = response.json()
-        if (!json.optBoolean("enabled", true)) throw CloudError("Ключ выключен в Creator Dashboard. Включите его (Enable Key) и попробуйте снова.")
-        if (json.optBoolean("expired", false)) throw CloudError("Срок действия ключа истёк. Продлите его в Creator Dashboard или создайте новый.")
+        if (!json.optBoolean("enabled", true)) throw CloudError(L.t("Ключ выключен в Creator Dashboard. Включите его (Enable Key) и попробуйте снова.", "The key is disabled in Creator Dashboard. Enable it (Enable Key) and try again."))
+        if (json.optBoolean("expired", false)) throw CloudError(L.t("Срок действия ключа истёк. Продлите его в Creator Dashboard или создайте новый.", "The key has expired. Extend it in Creator Dashboard or create a new one."))
         val universes = linkedSetOf<String>()
         var all = false
         var publish = false
@@ -270,7 +270,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
     fun universeOf(placeId: String): String {
         val response = request("GET", "https://apis.roblox.com/universes/v1/places/$placeId/universe", auth = false)
         val id = if (response.code == 200) response.json().opt("universeId")?.toString() else null
-        if (id.isNullOrEmpty() || id == "null") throw CloudError("Плейс $placeId не найден.")
+        if (id.isNullOrEmpty() || id == "null") throw CloudError(L.t("Плейс $placeId не найден.", "Place $placeId not found."))
         return id
     }
 
@@ -288,14 +288,14 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         if (response.code != 200) {
             throw CloudError(
                 when (response.code) {
-                    401 -> if (cookie) "Сеанс Roblox закончился — войдите снова." else "Roblox не принял ключ${detail(response)}."
+                    401 -> if (cookie) L.t("Сеанс Roblox закончился — войдите снова.", "The Roblox session ended — sign in again.") else L.t("Roblox не принял ключ${detail(response)}.", "Roblox didn't accept the key${detail(response)}.")
                     403 -> if (cookie) {
-                        "Roblox не дал скачать этот плейс${detail(response)}. Скачивать можно только плейсы, которые вам разрешено редактировать."
+                        L.t("Roblox не дал скачать этот плейс${detail(response)}. Скачивать можно только плейсы, которые вам разрешено редактировать.", "Roblox didn't let you download this place${detail(response)}. You can only download places you may edit.")
                     } else {
-                        "Ключу не разрешено скачивать этот плейс${detail(response)}. Добавьте ключу разрешение legacy-asset → Manage."
+                        L.t("Ключу не разрешено скачивать этот плейс${detail(response)}. Добавьте ключу разрешение legacy-asset → Manage.", "The key may not download this place${detail(response)}. Give the key the legacy-asset → Manage permission.")
                     }
-                    404 -> "Плейс не найден${detail(response)}."
-                    429 -> "Слишком много запросов к Roblox. Подождите минуту."
+                    404 -> L.t("Плейс не найден${detail(response)}.", "Place not found${detail(response)}.")
+                    429 -> L.t("Слишком много запросов к Roblox. Подождите минуту.", "Too many requests to Roblox. Wait a minute.")
                     else -> failure(response)
                 },
             )
@@ -306,10 +306,10 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         }
         if (location.isEmpty()) {
             val reason = json.optJSONArray("errors")?.optJSONObject(0)?.optString("message").orEmpty()
-            throw CloudError("Roblox не отдал файл плейса" + if (reason.isEmpty()) "." else ": $reason.")
+            throw CloudError(L.t("Roblox не отдал файл плейса", "Roblox didn't return the place file") + if (reason.isEmpty()) "." else ": $reason.")
         }
         val file = request("GET", location, auth = false)
-        if (file.code != 200) throw CloudError("Не удалось скачать файл плейса (${file.code}).")
+        if (file.code != 200) throw CloudError(L.t("Не удалось скачать файл плейса (${file.code}).", "Couldn't download the place file (${file.code})."))
         val bytes = file.body
         return if (bytes.size > 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()) {
             GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
@@ -326,7 +326,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
     fun upload(universe: String, place: String, bytes: ByteArray, xml: Boolean, publish: Boolean): Long {
         if (cookie) return uploadAsSession(place, bytes, xml)
         if (bytes.size > MAX_UPLOAD) {
-            throw CloudError("Файл больше 10 МБ (${bytes.size / 1_048_576} МБ), а Roblox принимает места только до 10 МБ.")
+            throw CloudError(L.t("Файл больше 10 МБ (${bytes.size / 1_048_576} МБ), а Roblox принимает места только до 10 МБ.", "The file is over 10 MB (${bytes.size / 1_048_576} MB), and Roblox only accepts places up to 10 MB."))
         }
         val type = if (publish) "Published" else "Saved"
         val response = request(
@@ -336,12 +336,12 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         if (response.code != 200) {
             throw CloudError(
                 when (response.code) {
-                    400 -> "Roblox не принял файл${detail(response)}."
-                    401 -> "Roblox не принял ключ${detail(response)}."
-                    403 -> "Ключу не разрешено сохранять в эту игру${detail(response)}. Проверьте разрешение universe-places → Write и выбранные игры."
-                    404 -> "Плейс не найден${detail(response)}."
-                    409 -> "Roblox отказал${detail(response)}. Возможно, плейс не из этой игры или в нём включён Team Create."
-                    429 -> "Слишком много сохранений подряд. Подождите минуту и повторите."
+                    400 -> L.t("Roblox не принял файл${detail(response)}.", "Roblox didn't accept the file${detail(response)}.")
+                    401 -> L.t("Roblox не принял ключ${detail(response)}.", "Roblox didn't accept the key${detail(response)}.")
+                    403 -> L.t("Ключу не разрешено сохранять в эту игру${detail(response)}. Проверьте разрешение universe-places → Write и выбранные игры.", "The key may not save to this game${detail(response)}. Check the universe-places → Write permission and the chosen games.")
+                    404 -> L.t("Плейс не найден${detail(response)}.", "Place not found${detail(response)}.")
+                    409 -> L.t("Roblox отказал${detail(response)}. Возможно, плейс не из этой игры или в нём включён Team Create.", "Roblox refused${detail(response)}. Maybe the place isn't from this game or Team Create is on.")
+                    429 -> L.t("Слишком много сохранений подряд. Подождите минуту и повторите.", "Too many saves in a row. Wait a minute and try again.")
                     else -> failure(response)
                 },
             )
@@ -356,7 +356,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
      */
     private fun uploadAsSession(place: String, bytes: ByteArray, xml: Boolean): Long {
         if (bytes.size > MAX_SESSION_UPLOAD) {
-            throw CloudError("Файл слишком большой для Roblox (${bytes.size / 1_048_576} МБ).")
+            throw CloudError(L.t("Файл слишком большой для Roblox (${bytes.size / 1_048_576} МБ).", "The file is too big for Roblox (${bytes.size / 1_048_576} MB)."))
         }
         val response = request(
             "POST", "https://data.roblox.com/Data/Upload.ashx?assetid=$place",
@@ -366,11 +366,11 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         if (response.code != 200) {
             throw CloudError(
                 when (response.code) {
-                    401 -> "Сеанс Roblox закончился — войдите снова."
-                    403 -> "Roblox не разрешил сохранить в этот плейс${detail(response)}. Нужны права на редактирование игры."
-                    404 -> "Плейс не найден${detail(response)}."
-                    409 -> "Roblox отказал${detail(response)}. Возможно, в плейсе идёт Team Create."
-                    429 -> "Слишком много сохранений подряд. Подождите минуту и повторите."
+                    401 -> L.t("Сеанс Roblox закончился — войдите снова.", "The Roblox session ended — sign in again.")
+                    403 -> L.t("Roblox не разрешил сохранить в этот плейс${detail(response)}. Нужны права на редактирование игры.", "Roblox didn't allow saving to this place${detail(response)}. You need edit rights to the game.")
+                    404 -> L.t("Плейс не найден${detail(response)}.", "Place not found${detail(response)}.")
+                    409 -> L.t("Roblox отказал${detail(response)}. Возможно, в плейсе идёт Team Create.", "Roblox refused${detail(response)}. Maybe Team Create is running in the place.")
+                    429 -> L.t("Слишком много сохранений подряд. Подождите минуту и повторите.", "Too many saves in a row. Wait a minute and try again.")
                     else -> failure(response)
                 },
             )
@@ -392,7 +392,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         body: ByteArray? = null,
         contentType: String? = null,
         auth: Boolean = true,
-        userAgent: String = "RBX-Explorer/1.0 (Android)",
+        userAgent: String = "RobloxExplorer/1.0 (Android)",
     ): Response {
         val response = send(method, url, body, contentType, auth, userAgent)
         if (cookie && auth && response.code == 403 && response.csrf.isNotEmpty() && response.csrf != csrf) {
@@ -439,7 +439,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
             val stream: InputStream? = if (code in 200..299) connection.inputStream else connection.errorStream
             return Response(code, stream?.use { it.readBytes() } ?: ByteArray(0), connection.getHeaderField("x-csrf-token").orEmpty())
         } catch (err: IOException) {
-            throw CloudError("Нет связи с Roblox: ${err.message ?: err.javaClass.simpleName}")
+            throw CloudError(L.t("Нет связи с Roblox: ${err.message ?: err.javaClass.simpleName}", "Can't reach Roblox: ${err.message ?: err.javaClass.simpleName}"))
         } finally {
             connection.disconnect()
         }
@@ -456,7 +456,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         return if (message.isEmpty()) "" else " ($message)"
     }
 
-    private fun failure(response: Response): String = "Ошибка Roblox ${response.code}${detail(response)}."
+    private fun failure(response: Response): String = L.t("Ошибка Roblox ${response.code}${detail(response)}.", "Roblox error ${response.code}${detail(response)}.")
 
     private fun strings(array: JSONArray?): List<String> =
         if (array == null) emptyList() else (0 until array.length()).map { array.opt(it).toString() }

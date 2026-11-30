@@ -34,7 +34,7 @@ import java.io.InputStream
 import java.util.concurrent.Executors
 
 /**
- * RBX Explorer: the wasm build of `crates/rbx_explorer` in a WebView.
+ * RobloxExplorer: the wasm build of `crates/rbx_explorer` in a WebView.
  *
  * The page does everything a user sees — the tree, the property sheet, the
  * script editor — and this activity does what a page can't:
@@ -81,6 +81,7 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        L.load(this)
         // chrome://inspect for debug builds only.
         WebView.setWebContentsDebuggingEnabled(
             applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0,
@@ -615,13 +616,13 @@ class MainActivity : Activity() {
     /** Opens roblox.com's sign-in page; [LoginActivity] hands back the session. */
     private fun cloudLogin() {
         runCatching { startActivityForResult(Intent(this, LoginActivity::class.java), REQUEST_LOGIN) }
-            .onFailure { cloudError = "Не удалось открыть вход: ${it.message}"; cloudChanged() }
+            .onFailure { cloudError = L.t("Не удалось открыть вход: ${it.message}", "Couldn't open the sign-in: ${it.message}"); cloudChanged() }
     }
 
     private fun cloudOpen(universe: String, place: String, name: String) {
         val account = active()
         if (account == null) {
-            js("rbxOpenFailed(${quote("Аккаунт Roblox не подключён")})")
+            js("rbxOpenFailed(${quote(L.t("Аккаунт Roblox не подключён", "No Roblox account is connected"))})")
             return
         }
         net.execute {
@@ -646,7 +647,7 @@ class MainActivity : Activity() {
     private fun cloudUpload(universe: String, place: String, bytes: ByteArray, xml: Boolean, publish: Boolean) {
         val account = active()
         if (account == null) {
-            js("rbxCloudUploaded(false, 0, ${quote("Аккаунт Roblox не подключён")})")
+            js("rbxCloudUploaded(false, 0, ${quote(L.t("Аккаунт Roblox не подключён", "No Roblox account is connected"))})")
             return
         }
         net.execute {
@@ -663,8 +664,9 @@ class MainActivity : Activity() {
 
     // ---- system bars -----------------------------------------------------
 
-    private fun setBars(dark: Boolean) {
-        val surface = Color.parseColor(if (dark) "#10140f" else "#f7fbf1")
+    private fun setBars(dark: Boolean, color: String? = null) {
+        val fallback = Color.parseColor(if (dark) "#10140f" else "#f7fbf1")
+        val surface = color?.let { runCatching { Color.parseColor(it) }.getOrNull() } ?: fallback
         @Suppress("DEPRECATION")
         window.statusBarColor = surface
         @Suppress("DEPRECATION")
@@ -720,7 +722,7 @@ class MainActivity : Activity() {
             }
             @Suppress("DEPRECATION")
             runCatching { startActivityForResult(intent, REQUEST_OPEN) }
-                .onFailure { js("rbxOpenFailed(${quote("Нет приложения для выбора файлов")})") }
+                .onFailure { js("rbxOpenFailed(${quote(L.t("Нет приложения для выбора файлов", "No app to pick files"))})") }
         }
 
         @JavascriptInterface
@@ -766,7 +768,7 @@ class MainActivity : Activity() {
                 @Suppress("DEPRECATION")
                 runCatching { startActivityForResult(intent, REQUEST_CREATE) }.onFailure {
                     saveBytes = null
-                    js("rbxSaved(false, '', ${quote("Нет приложения для сохранения файлов")}, false)")
+                    js("rbxSaved(false, '', ${quote(L.t("Нет приложения для сохранения файлов", "No app to save files"))}, false)")
                 }
             }
         }
@@ -780,13 +782,13 @@ class MainActivity : Activity() {
             val held = contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
             if (!held) {
                 forget(id)
-                js("rbxOpenFailed(${quote("Нет доступа к файлу — откройте его заново")})")
+                js("rbxOpenFailed(${quote(L.t("Нет доступа к файлу — откройте его заново", "No access to the file — open it again"))})")
                 return@runOnUiThread
             }
             val name = displayName(uri)
             if (name == null) {
                 forget(id)
-                js("rbxOpenFailed(${quote("Файл больше не найден")})")
+                js("rbxOpenFailed(${quote(L.t("Файл больше не найден", "The file is gone"))})")
                 return@runOnUiThread
             }
             openUri(uri, persist = true)
@@ -795,10 +797,18 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setBars(dark: Boolean) = runOnUiThread { this@MainActivity.setBars(dark) }
 
+        /** The bars in the page's own surface colour (custom colours). */
+        @JavascriptInterface
+        fun setBarsColor(dark: Boolean, color: String) = runOnUiThread { this@MainActivity.setBars(dark, color) }
+
+        /** The page's interface language, for the app's own messages. */
+        @JavascriptInterface
+        fun setLang(code: String) = L.save(this@MainActivity, code)
+
         @JavascriptInterface
         fun copy(text: String) = runOnUiThread {
             val clipboard = getSystemService(ClipboardManager::class.java)
-            clipboard?.setPrimaryClip(ClipData.newPlainText("RBX Explorer", text))
+            clipboard?.setPrimaryClip(ClipData.newPlainText("RobloxExplorer", text))
         }
 
         @JavascriptInterface

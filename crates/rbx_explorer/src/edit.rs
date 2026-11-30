@@ -256,13 +256,19 @@ impl Document {
         if name == "Name" {
             return match value {
                 Variant::String(text) => self.rename(referent, &text),
-                _ => Err("имя — это текст".into()),
+                _ => Err(tr!("имя — это текст", "a name is text").into()),
             };
         }
         let database = ReflectionDatabase::shared();
-        let instance = self.dom.get(referent).ok_or("объекта больше нет")?;
+        let instance = self
+            .dom
+            .get(referent)
+            .ok_or(tr!("объекта больше нет", "the object is gone"))?;
         if matches!(name, "ClassName" | "Source" | "Parent") {
-            return Err(format!("{name} здесь не меняется"));
+            return Err(trf!(
+                "{name} здесь не меняется",
+                "{name} can't be changed here"
+            ));
         }
         let (key, value) = match database.stored_or_default(instance, name) {
             Some((key, like)) => (key.to_string(), coerce(value, like)),
@@ -279,7 +285,10 @@ impl Document {
     /// Clears a stored property, so the class default applies.
     pub fn reset_property(&mut self, referent: Ref, name: &str) -> Result<bool, String> {
         let database = ReflectionDatabase::shared();
-        let instance = self.dom.get(referent).ok_or("объекта больше нет")?;
+        let instance = self
+            .dom
+            .get(referent)
+            .ok_or(tr!("объекта больше нет", "the object is gone"))?;
         let class = instance.class().to_string();
         let keys: Vec<String> = database
             .stored_names(&class, name)
@@ -332,9 +341,16 @@ impl Document {
     }
 
     pub fn rename(&mut self, referent: Ref, name: &str) -> Result<bool, String> {
-        let instance = self.dom.get(referent).ok_or("объекта больше нет")?;
+        let instance = self
+            .dom
+            .get(referent)
+            .ok_or(tr!("объекта больше нет", "the object is gone"))?;
         if name.chars().count() > 100 {
-            return Err("имя длиннее 100 символов".into());
+            return Err(tr!(
+                "имя длиннее 100 символов",
+                "the name is longer than 100 characters"
+            )
+            .into());
         }
         let old = instance.name().to_string();
         if old == name {
@@ -375,11 +391,20 @@ impl Document {
             return Ok(false);
         }
         valid_attribute_name(new)?;
-        let instance = self.dom.get(referent).ok_or("объекта больше нет")?;
+        let instance = self
+            .dom
+            .get(referent)
+            .ok_or(tr!("объекта больше нет", "the object is gone"))?;
         let current = instance.attributes();
-        let value = current.get(old).cloned().ok_or("такого атрибута нет")?;
+        let value = current
+            .get(old)
+            .cloned()
+            .ok_or(tr!("такого атрибута нет", "no such attribute"))?;
         if current.contains_key(new) {
-            return Err(format!("атрибут «{new}» уже есть"));
+            return Err(trf!(
+                "атрибут «{new}» уже есть",
+                "attribute “{new}” already exists"
+            ));
         }
         let enum_type = attributes::enum_types(instance.properties().get("AttributesSerialize"))
             .get(old)
@@ -395,9 +420,15 @@ impl Document {
         referent: Ref,
         change: impl FnOnce(Option<&Variant>) -> Option<Variant>,
     ) -> Result<bool, String> {
-        let instance = self.dom.get(referent).ok_or("объекта больше нет")?;
+        let instance = self
+            .dom
+            .get(referent)
+            .ok_or(tr!("объекта больше нет", "the object is gone"))?;
         let old = instance.properties().get("AttributesSerialize").cloned();
-        let new = change(old.as_ref()).ok_or("атрибуты этого объекта не читаются")?;
+        let new = change(old.as_ref()).ok_or(tr!(
+            "атрибуты этого объекта не читаются",
+            "this object's attributes can't be read"
+        ))?;
         let new = match &new {
             Variant::String(text) if text.is_empty() => None,
             _ => Some(new),
@@ -414,7 +445,10 @@ impl Document {
         for tag in tags {
             valid_tag(tag)?;
         }
-        let instance = self.dom.get(referent).ok_or("объекта больше нет")?;
+        let instance = self
+            .dom
+            .get(referent)
+            .ok_or(tr!("объекта больше нет", "the object is gone"))?;
         let current: Vec<String> = instance.tags().iter().map(|tag| tag.to_string()).collect();
         if current == tags {
             return Ok(false);
@@ -449,15 +483,15 @@ impl Document {
     pub fn insert(&mut self, class: &str, parent: Option<Ref>) -> Result<Ref, String> {
         let database = ReflectionDatabase::shared();
         if database.class(class).is_none() {
-            return Err(format!("класса {class} нет"));
+            return Err(trf!("класса {class} нет", "there is no class {class}"));
         }
         if !database.is_creatable(class) || database.is_service(class) {
-            return Err(format!("{class} нельзя создать"));
+            return Err(trf!("{class} нельзя создать", "{class} can't be created"));
         }
         let parent = parent.or_else(|| self.default_parent());
         if let Some(parent) = parent {
             if self.dom.get(parent).is_none() {
-                return Err("объекта больше нет".into());
+                return Err(tr!("объекта больше нет", "the object is gone").into());
             }
         }
         let referent = self.dom.new_instance(class, class, parent);
@@ -487,7 +521,7 @@ impl Document {
 
     pub fn delete(&mut self, referent: Ref) -> Result<(), String> {
         if !self.can_delete(referent) {
-            return Err("службу удалить нельзя".into());
+            return Err(tr!("службу удалить нельзя", "a service can't be deleted").into());
         }
         let parent = self.dom.parent(referent);
         let index = self.dom.index_in_parent(referent).unwrap_or(0);
@@ -505,19 +539,27 @@ impl Document {
     /// a model has room at the root.
     pub fn can_move_to(&self, referent: Ref, parent: Option<Ref>) -> Result<(), String> {
         if !self.can_delete(referent) {
-            return Err("службу переместить нельзя".into());
+            return Err(tr!("службу переместить нельзя", "a service can't be moved").into());
         }
         match parent {
-            None if self.kind == Kind::Place => Err("в корень плейса можно класть только службы".into()),
+            None if self.kind == Kind::Place => Err(tr!(
+                "в корень плейса можно класть только службы",
+                "only services go at the root of a place"
+            )
+            .into()),
             None => Ok(()),
             Some(parent) => {
                 if self.dom.get(parent).is_none() {
-                    return Err("объекта больше нет".into());
+                    return Err(tr!("объекта больше нет", "the object is gone").into());
                 }
                 let mut at = Some(parent);
                 while let Some(ancestor) = at {
                     if ancestor == referent {
-                        return Err("нельзя переместить объект внутрь него самого".into());
+                        return Err(tr!(
+                            "нельзя переместить объект внутрь него самого",
+                            "an object can't be moved into itself"
+                        )
+                        .into());
                     }
                     at = self.dom.parent(ancestor);
                 }
@@ -579,7 +621,7 @@ impl Document {
     /// A copy of `referent` next to it.
     pub fn duplicate(&mut self, referent: Ref) -> Result<Ref, String> {
         if !self.can_delete(referent) {
-            return Err("службу копировать нельзя".into());
+            return Err(tr!("службу копировать нельзя", "a service can't be copied").into());
         }
         let parent = self.dom.parent(referent);
         let index = self.dom.index_in_parent(referent).unwrap_or(0) + 1;
@@ -600,12 +642,12 @@ impl Document {
         parent: Option<Ref>,
     ) -> Result<Vec<Ref>, String> {
         if clipboard.roots.is_empty() {
-            return Err("буфер пуст".into());
+            return Err(tr!("буфер пуст", "the clipboard is empty").into());
         }
         let parent = parent.or_else(|| self.default_parent());
         if let Some(parent) = parent {
             if self.dom.get(parent).is_none() {
-                return Err("объекта больше нет".into());
+                return Err(tr!("объекта больше нет", "the object is gone").into());
             }
         }
         let copies = copy_subtrees(&clipboard.dom, &clipboard.roots, &mut self.dom, parent);
@@ -859,32 +901,52 @@ pub fn coerce(value: Variant, like: &Variant) -> Variant {
 /// Roblox's rules for attribute names.
 pub fn valid_attribute_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err("у атрибута должно быть имя".into());
+        return Err(tr!("у атрибута должно быть имя", "an attribute needs a name").into());
     }
     if name.len() > 100 {
-        return Err("имя атрибута длиннее 100 символов".into());
+        return Err(tr!(
+            "имя атрибута длиннее 100 символов",
+            "the attribute name is longer than 100 characters"
+        )
+        .into());
     }
     if name.starts_with("RBX") {
-        return Err("имена на RBX зарезервированы Roblox".into());
+        return Err(tr!(
+            "имена на RBX зарезервированы Roblox",
+            "names starting with RBX are reserved by Roblox"
+        )
+        .into());
     }
     if !name
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
     {
-        return Err("в имени атрибута только латиница, цифры и _".into());
+        return Err(tr!(
+            "в имени атрибута только латиница, цифры и _",
+            "attribute names allow only Latin letters, digits and _"
+        )
+        .into());
     }
     Ok(())
 }
 
 pub fn valid_tag(tag: &str) -> Result<(), String> {
     if tag.is_empty() {
-        return Err("пустой тег".into());
+        return Err(tr!("пустой тег", "empty tag").into());
     }
     if tag.contains('\0') {
-        return Err("в теге недопустимый символ".into());
+        return Err(tr!(
+            "в теге недопустимый символ",
+            "the tag has an invalid character"
+        )
+        .into());
     }
     if tag.chars().count() > 100 {
-        return Err("тег длиннее 100 символов".into());
+        return Err(tr!(
+            "тег длиннее 100 символов",
+            "the tag is longer than 100 characters"
+        )
+        .into());
     }
     Ok(())
 }
@@ -1036,7 +1098,9 @@ mod tests {
         assert_eq!(doc.change_count(), steps);
         // The candidates leave out the object's own subtree.
         let targets = doc.move_targets(model);
-        assert!(targets.iter().all(|(r, _)| *r != Some(model) && *r != Some(wheel)));
+        assert!(targets
+            .iter()
+            .all(|(r, _)| *r != Some(model) && *r != Some(wheel)));
         assert!(targets.contains(&(Some(storage), 0)));
     }
 

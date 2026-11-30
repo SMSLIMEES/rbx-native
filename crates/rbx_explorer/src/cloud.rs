@@ -7,7 +7,7 @@
 //!
 //! ```json
 //! { "available": true, "connected": true, "busy": false, "error": "",
-//!   "keyName": "RBX Explorer", "canDownload": true, "canPublish": true,
+//!   "keyName": "RobloxExplorer", "canDownload": true, "canPublish": true,
 //!   "user": { "id": "1", "name": "builderman", "displayName": "Builder" },
 //!   "universes": [ { "id": "10", "name": "My game",
 //!                    "places": [ { "id": "20", "name": "Lobby", "root": true } ] } ] }

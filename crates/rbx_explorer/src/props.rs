@@ -50,15 +50,18 @@ impl Edit {
     pub fn labels(&self) -> &'static [&'static str] {
         match self {
             Edit::None | Edit::Bool | Edit::Enum(_) | Edit::BrickColor => &[],
-            Edit::Text | Edit::Content => &["Значение"],
-            Edit::Int | Edit::Float => &["Число"],
+            Edit::Text | Edit::Content => tr!(&["Значение"], &["Value"]),
+            Edit::Int | Edit::Float => tr!(&["Число"], &["Number"]),
             Edit::Vector2 => &["X", "Y"],
             Edit::Vector3 => &["X", "Y", "Z"],
             Edit::Color => &["R", "G", "B"],
             Edit::UDim => &["Scale", "Offset"],
             Edit::UDim2 => &["X Scale", "X Offset", "Y Scale", "Y Offset"],
-            Edit::CFrame => &["X", "Y", "Z", "Поворот X°", "Поворот Y°", "Поворот Z°"],
-            Edit::NumberRange => &["Мин", "Макс"],
+            Edit::CFrame => tr!(
+                &["X", "Y", "Z", "Поворот X°", "Поворот Y°", "Поворот Z°"],
+                &["X", "Y", "Z", "Rotation X°", "Rotation Y°", "Rotation Z°"]
+            ),
+            Edit::NumberRange => tr!(&["Мин", "Макс"], &["Min", "Max"]),
         }
     }
 }
@@ -123,8 +126,11 @@ const SKIPPED: &[&str] = &[
     "ScriptGuid",
 ];
 
-/// Russian titles for the categories.
+/// Titles for the categories (Studio's own names in English).
 fn category_title(category: &str) -> String {
+    if crate::i18n::en() {
+        return category.to_string();
+    }
     match category {
         "Data" => "Данные",
         "Appearance" => "Внешний вид",
@@ -386,7 +392,7 @@ pub fn fields(value: &Variant) -> Vec<String> {
 pub fn parse_number(text: &str) -> Result<f64, String> {
     let text = text.trim().replace(',', ".").replace('−', "-");
     if text.is_empty() {
-        return Err("пустое поле".into());
+        return Err(tr!("пустое поле", "empty field").into());
     }
     if let Ok(value) = text.parse::<f64>() {
         return Ok(value);
@@ -405,18 +411,22 @@ pub fn parse_number(text: &str) -> Result<f64, String> {
             }
         }
     }
-    Err(format!("«{text}» — не число"))
+    Err(trf!("«{text}» — не число", "“{text}” is not a number"))
 }
 
 /// The value the edit dialog's `fields` describe.
 pub fn parse(edit: &Edit, fields: &[String]) -> Result<Variant, String> {
     let get = |index: usize| -> Result<f64, String> {
-        let text = fields.get(index).ok_or("не хватает полей")?;
+        let text = fields
+            .get(index)
+            .ok_or(tr!("не хватает полей", "missing fields"))?;
         parse_number(text)
     };
     let f = |index: usize| get(index).map(|v| v as f32);
     Ok(match edit {
-        Edit::None | Edit::Enum(_) | Edit::BrickColor => return Err("не редактируется".into()),
+        Edit::None | Edit::Enum(_) | Edit::BrickColor => {
+            return Err(tr!("не редактируется", "not editable").into())
+        }
         Edit::Bool => Variant::Bool(fields.first().is_some_and(|v| v == "true")),
         Edit::Text => Variant::String(fields.first().cloned().unwrap_or_default()),
         Edit::Content => {
@@ -439,7 +449,7 @@ pub fn parse(edit: &Edit, fields: &[String]) -> Result<Variant, String> {
         Edit::Int => {
             let value = get(0)?;
             if value.fract() != 0.0 {
-                return Err("нужно целое число".into());
+                return Err(tr!("нужно целое число", "a whole number is needed").into());
             }
             Variant::Int64(value as i64)
         }
@@ -453,12 +463,16 @@ pub fn parse(edit: &Edit, fields: &[String]) -> Result<Variant, String> {
         Edit::Color => {
             let first = fields.first().map(|t| t.trim()).unwrap_or_default();
             let rgb = if let Some(hex) = first.strip_prefix('#') {
-                parse_hex(hex).ok_or("цвет в виде #RRGGBB")?
+                parse_hex(hex).ok_or(tr!("цвет в виде #RRGGBB", "a colour as #RRGGBB"))?
             } else {
                 let channel = |index: usize| -> Result<u8, String> {
                     let value = get(index)?;
                     if !(0.0..=255.0).contains(&value) {
-                        return Err("каналы цвета — от 0 до 255".into());
+                        return Err(tr!(
+                            "каналы цвета — от 0 до 255",
+                            "colour channels go from 0 to 255"
+                        )
+                        .into());
                     }
                     Ok(value.round() as u8)
                 };
@@ -495,7 +509,11 @@ pub fn parse(edit: &Edit, fields: &[String]) -> Result<Variant, String> {
         Edit::NumberRange => {
             let (min, max) = (f(0)?, f(1)?);
             if min > max {
-                return Err("минимум больше максимума".into());
+                return Err(tr!(
+                    "минимум больше максимума",
+                    "the minimum is above the maximum"
+                )
+                .into());
             }
             Variant::NumberRange(rbx_dom::NumberRange { min, max })
         }
@@ -558,8 +576,14 @@ fn number_exact(value: f64) -> String {
     }
 }
 
-/// `count` with the Russian noun form that goes with it.
+/// `count` with the noun form that goes with it. The forms are Russian;
+/// in English the noun comes from `english`.
 pub fn plural(count: usize, one: &str, few: &str, many: &str) -> String {
+    if crate::i18n::en() {
+        let (singular, plural) = english(one);
+        let form = if count == 1 { singular } else { plural };
+        return format!("{} {form}", group_digits(count));
+    }
     let form = match (count % 10, count % 100) {
         (_, 11..=14) => many,
         (1, _) => one,
@@ -567,6 +591,23 @@ pub fn plural(count: usize, one: &str, few: &str, many: &str) -> String {
         _ => many,
     };
     format!("{} {form}", group_digits(count))
+}
+
+/// The English singular and plural for a Russian noun given to `plural`.
+fn english(one: &str) -> (&str, &str) {
+    match one {
+        "аккаунт" => ("account", "accounts"),
+        "игра" => ("game", "games"),
+        "объект" => ("object", "objects"),
+        "плейс" => ("place", "places"),
+        "скрипт" => ("script", "scripts"),
+        "совпадение" => ("match", "matches"),
+        "строка" => ("line", "lines"),
+        "точка" => ("point", "points"),
+        "дочерний объект" => ("child", "children"),
+        "версия" => ("version", "versions"),
+        other => (other, other),
+    }
 }
 
 /// `1234567` as `1 234 567` (with narrow no-break spaces).
@@ -582,21 +623,31 @@ pub fn group_digits(count: usize) -> String {
     out
 }
 
-/// A byte count as Russian units, `4,2 МБ`.
+/// A byte count in readable units, `4,2 МБ` (`4.2 MB` in English).
 pub fn human_bytes(bytes: usize) -> String {
-    const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
+    let en = crate::i18n::en();
+    let units: [&str; 4] = if en {
+        ["B", "KB", "MB", "GB"]
+    } else {
+        ["Б", "КБ", "МБ", "ГБ"]
+    };
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
+    while value >= 1024.0 && unit + 1 < units.len() {
         value /= 1024.0;
         unit += 1;
     }
     if unit == 0 {
-        format!("{bytes} {}", UNITS[0])
+        format!("{bytes} {}", units[0])
     } else if value < 10.0 {
-        format!("{:.1} {}", value, UNITS[unit]).replace('.', ",")
+        let text = format!("{:.1} {}", value, units[unit]);
+        if en {
+            text
+        } else {
+            text.replace('.', ",")
+        }
     } else {
-        format!("{:.0} {}", value, UNITS[unit])
+        format!("{:.0} {}", value, units[unit])
     }
 }
 
@@ -795,7 +846,9 @@ pub fn describe(dom: &WeakDom, value: &Variant, value_type: Option<&str>) -> Val
             f(rect.max.y)
         )),
         Variant::PhysicalProperties(properties) => match properties {
-            rbx_dom::PhysicalProperties::Default => Value::Text("По умолчанию".into()),
+            rbx_dom::PhysicalProperties::Default => {
+                Value::Text(tr!("По умолчанию", "Default").into())
+            }
             rbx_dom::PhysicalProperties::Custom {
                 density,
                 friction,
@@ -808,7 +861,7 @@ pub fn describe(dom: &WeakDom, value: &Variant, value_type: Option<&str>) -> Val
                 f(*elasticity)
             )),
         },
-        Variant::SharedString(_) => Value::Text("общие данные".into()),
+        Variant::SharedString(_) => Value::Text(tr!("общие данные", "shared data").into()),
         Variant::UDim(value) => Value::Mono(format!("{{{}}}", udim(value))),
         Variant::UDim2(value) => {
             Value::Mono(format!("{{{}}}, {{{}}}", udim(&value.x), udim(&value.y)))
@@ -834,9 +887,11 @@ pub fn describe(dom: &WeakDom, value: &Variant, value_type: Option<&str>) -> Val
                 None => Value::Ref(None, "—".into()),
             },
         },
-        Variant::Unknown { raw, .. } => {
-            Value::Text(format!("двоичные данные, {}", human_bytes(raw.len())))
-        }
+        Variant::Unknown { raw, .. } => Value::Text(trf!(
+            "двоичные данные, {}",
+            "binary data, {}",
+            human_bytes(raw.len())
+        )),
     }
 }
 

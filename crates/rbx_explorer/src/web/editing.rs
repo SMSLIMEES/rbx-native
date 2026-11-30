@@ -193,15 +193,15 @@ impl App {
                     Some(focus) => {
                         self.changed(focus);
                         self.snack(if undo {
-                            "Отменено"
+                            tr!("Отменено", "Undone")
                         } else {
-                            "Повторено"
+                            tr!("Повторено", "Redone")
                         });
                     }
                     None => self.snack(if undo {
-                        "Отменять нечего"
+                        tr!("Отменять нечего", "Nothing to undo")
                     } else {
-                        "Повторять нечего"
+                        tr!("Повторять нечего", "Nothing to redo")
                     }),
                 }
             }
@@ -278,8 +278,8 @@ impl App {
                     self.sheet_ref = referent;
                     self.edit_dialog(&edit_ui::text_dialog(
                         s::NEW_LABEL,
-                        "Новый тег",
-                        "Тег",
+                        tr!("Новый тег", "New tag"),
+                        tr!("Тег", "Tag"),
                         "",
                         "tag-add-ok",
                     ));
@@ -312,7 +312,7 @@ impl App {
                     .collect();
                 let result = document.set_tags(referent, &tags);
                 self.report(result, None);
-                self.snack(&format!("Тег «{key}» убран"));
+                self.snack(&trf!("Тег «{key}» убран", "Tag “{key}” removed"));
             }
             "rename" => {
                 let (Some(referent), Some(document)) = (referent, self.document.as_ref()) else {
@@ -326,8 +326,8 @@ impl App {
                 self.sheet_ref = Some(referent);
                 self.edit_dialog(&edit_ui::text_dialog(
                     s::EDIT,
-                    "Переименовать",
-                    "Имя",
+                    tr!("Переименовать", "Rename"),
+                    tr!("Имя", "Name"),
                     &name,
                     "rename-ok",
                 ));
@@ -371,7 +371,9 @@ impl App {
                 let (Some(referent), Some(document)) = (referent, self.document.as_ref()) else {
                     return true;
                 };
-                if let Err(message) = document.can_move_to(referent, document.dom().parent(referent)) {
+                if let Err(message) =
+                    document.can_move_to(referent, document.dom().parent(referent))
+                {
                     self.snack(&message);
                     return true;
                 }
@@ -404,7 +406,7 @@ impl App {
                     Ok(copy) => {
                         self.sheet_ref = Some(copy);
                         self.changed(Some(copy));
-                        self.snack("Дубликат создан");
+                        self.snack(tr!("Дубликат создан", "Duplicate created"));
                     }
                     Err(message) => self.snack(&message),
                 }
@@ -423,10 +425,10 @@ impl App {
                     }
                     self.sheet_ref = None;
                     self.changed(None);
-                    self.snack(&format!("Вырезано: {label}"));
+                    self.snack(&trf!("Вырезано: {label}", "Cut: {label}"));
                 } else {
                     self.show_sheet(referent, false);
-                    self.snack(&format!("Скопировано: {label}"));
+                    self.snack(&trf!("Скопировано: {label}", "Copied: {label}"));
                 }
             }
             "paste" => {
@@ -440,7 +442,11 @@ impl App {
                         let first = copies.first().copied();
                         self.sheet_ref = None;
                         self.changed(first);
-                        self.snack(&format!("Вставлено: {}", clipboard_label(&self.clipboard)));
+                        self.snack(&trf!(
+                            "Вставлено: {}",
+                            "Pasted: {}",
+                            clipboard_label(&self.clipboard)
+                        ));
                     }
                     Err(message) => self.snack(&message),
                 }
@@ -463,7 +469,11 @@ impl App {
                         }
                         self.changed(None);
                         let _ = parent;
-                        self.snack_action(&format!("Удалено: {name}"), "doc-undo", "Отменить");
+                        self.snack_action(
+                            &trf!("Удалено: {name}", "Deleted: {name}"),
+                            "doc-undo",
+                            tr!("Отменить", "Undo"),
+                        );
                     }
                     Err(message) => self.snack(&message),
                 }
@@ -603,7 +613,10 @@ impl App {
             .get(referent)
             .is_some_and(|i| i.attributes().contains_key(&name))
         {
-            self.field_error(&format!("атрибут «{name}» уже есть"));
+            self.field_error(&trf!(
+                "атрибут «{name}» уже есть",
+                "attribute “{name}” already exists"
+            ));
             return;
         }
         let types = edit_ui::attribute_types();
@@ -640,9 +653,9 @@ impl App {
                 self.close_overlay();
                 if moved {
                     self.changed(Some(referent));
-                    self.snack(&format!("Перемещено в «{place}»"));
+                    self.snack(&trf!("Перемещено в «{place}»", "Moved to “{place}”"));
                 } else {
-                    self.snack("Объект уже здесь");
+                    self.snack(tr!("Объект уже здесь", "The object is already here"));
                 }
             }
             Err(message) => self.snack(&message),
@@ -663,7 +676,7 @@ impl App {
                 } else {
                     self.show_sheet(referent, true);
                 }
-                self.snack(&format!("Добавлено: {class}"));
+                self.snack(&trf!("Добавлено: {class}", "Added: {class}"));
             }
             Err(message) => self.snack(&message),
         }

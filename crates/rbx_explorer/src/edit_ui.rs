@@ -25,23 +25,59 @@ pub fn sheet_actions(document: &Document, referent: Ref, clipboard: Option<&str>
             esc(label)
         );
     };
-    chip(&mut out, "ins", s::ADD_BOX, "Вставить объект", "");
+    chip(
+        &mut out,
+        "ins",
+        s::ADD_BOX,
+        tr!("Вставить объект", "Insert object"),
+        "",
+    );
     if let Some(label) = clipboard {
         chip(
             &mut out,
             "paste",
             s::CONTENT_PASTE,
-            &format!("Вставить {label}"),
+            &trf!("Вставить {label}", "Insert {label}"),
             "",
         );
     }
     if deletable {
-        chip(&mut out, "rename", s::EDIT, "Переименовать", "");
-        chip(&mut out, "move", s::DRIVE_FILE_MOVE, "Переместить", "");
-        chip(&mut out, "dup", s::LIBRARY_ADD, "Дублировать", "");
-        chip(&mut out, "copy-inst", s::CONTENT_COPY, "Копировать", "");
-        chip(&mut out, "cut", s::CONTENT_CUT, "Вырезать", "");
-        chip(&mut out, "del", s::DELETE, "Удалить", " danger");
+        chip(
+            &mut out,
+            "rename",
+            s::EDIT,
+            tr!("Переименовать", "Rename"),
+            "",
+        );
+        chip(
+            &mut out,
+            "move",
+            s::DRIVE_FILE_MOVE,
+            tr!("Переместить", "Move"),
+            "",
+        );
+        chip(
+            &mut out,
+            "dup",
+            s::LIBRARY_ADD,
+            tr!("Дублировать", "Duplicate"),
+            "",
+        );
+        chip(
+            &mut out,
+            "copy-inst",
+            s::CONTENT_COPY,
+            tr!("Копировать", "Copy"),
+            "",
+        );
+        chip(&mut out, "cut", s::CONTENT_CUT, tr!("Вырезать", "Cut"), "");
+        chip(
+            &mut out,
+            "del",
+            s::DELETE,
+            tr!("Удалить", "Delete"),
+            " danger",
+        );
     }
     out.push_str("</div>");
     out
@@ -50,8 +86,10 @@ pub fn sheet_actions(document: &Document, referent: Ref, clipboard: Option<&str>
 /// The instance's attributes, each editable, and a row to add one.
 pub fn attributes_group(dom: &WeakDom, referent: Ref) -> String {
     let r = referent.value();
-    let mut out =
-        String::from("<div class=\"group\"><div class=\"gh\">Атрибуты</div><div class=\"gb\">");
+    let mut out = String::from(tr!(
+        "<div class=\"group\"><div class=\"gh\">Атрибуты</div><div class=\"gb\">",
+        "<div class=\"group\"><div class=\"gh\">Attributes</div><div class=\"gb\">"
+    ));
     for property in props::attributes(dom, referent) {
         // Enum attributes can still be renamed or removed.
         let property = props::Property {
@@ -64,64 +102,59 @@ pub fn attributes_group(dom: &WeakDom, referent: Ref) -> String {
         };
         out.push_str(&property_row(r, &property, "attr"));
     }
-    let _ = write!(
-        out,
-        "<div class=\"prop ed st add def\" data-act=\"attr-add\" data-ref=\"{r}\">{}<span class=\"k\">Добавить атрибут</span></div></div></div>",
+    let _ = write!(out, "{}", trf!("<div class=\"prop ed st add def\" data-act=\"attr-add\" data-ref=\"{r}\">{}<span class=\"k\">Добавить атрибут</span></div></div></div>", "<div class=\"prop ed st add def\" data-act=\"attr-add\" data-ref=\"{r}\">{}<span class=\"k\">Add attribute</span></div></div></div>",
         svg(s::ADD, "i sm")
-    );
+    ));
     out
 }
 
 /// The instance's `CollectionService` tags as chips.
 pub fn tags_group(dom: &WeakDom, referent: Ref) -> String {
     let r = referent.value();
-    let mut out =
-        String::from("<div class=\"group\"><div class=\"gh\">Теги</div><div class=\"gb tags\">");
+    let mut out = String::from(tr!(
+        "<div class=\"group\"><div class=\"gh\">Теги</div><div class=\"gb tags\">",
+        "<div class=\"group\"><div class=\"gh\">Tags</div><div class=\"gb tags\">"
+    ));
     if let Some(instance) = dom.get(referent) {
         for tag in instance.tags() {
-            let _ = write!(
-                out,
-                "<button class=\"chip st tagchip\" data-act=\"tag-del\" data-ref=\"{r}\" data-key=\"{}\" title=\"Убрать тег\">{}{}</button>",
+            let _ = write!(out, "{}", trf!("<button class=\"chip st tagchip\" data-act=\"tag-del\" data-ref=\"{r}\" data-key=\"{}\" title=\"Убрать тег\">{}{}</button>", "<button class=\"chip st tagchip\" data-act=\"tag-del\" data-ref=\"{r}\" data-key=\"{}\" title=\"Remove tag\">{}{}</button>",
                 esc(tag),
                 svg(s::SELL, "i"),
                 esc(tag)
-            );
+            ));
         }
     }
-    let _ = write!(
-        out,
-        "<button class=\"chip st\" data-act=\"tag-add\" data-ref=\"{r}\">{}Тег</button></div></div>",
+    let _ = write!(out, "{}", trf!("<button class=\"chip st\" data-act=\"tag-add\" data-ref=\"{r}\">{}Тег</button></div></div>", "<button class=\"chip st\" data-act=\"tag-add\" data-ref=\"{r}\">{}Tag</button></div></div>",
         svg(s::NEW_LABEL, "i")
-    );
+    ));
     out
 }
 
 /// The class picker: a search field over [`insert_list`].
 pub fn insert_dialog(parent: &str, query: &str) -> String {
-    let body = format!(
-        "<div class=\"t-body-s muted\">В «{}»</div><label class=\"field\"><input id=\"iq\" type=\"search\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Класс</span></label><div class=\"pick-list\" id=\"ilist\">{}</div>",
+    let body = trf!("<div class=\"t-body-s muted\">В «{}»</div><label class=\"field\"><input id=\"iq\" type=\"search\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Класс</span></label><div class=\"pick-list\" id=\"ilist\">{}</div>", "<div class=\"t-body-s muted\">Into “{}”</div><label class=\"field\"><input id=\"iq\" type=\"search\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Class</span></label><div class=\"pick-list\" id=\"ilist\">{}</div>",
         esc(parent),
         esc(query),
         insert_list(query)
     );
     dialog(
         Some(s::ADD_BOX),
-        "Вставить объект",
+        tr!("Вставить объект", "Insert object"),
         &body,
-        &[("dismiss", "Отмена", "text")],
+        &[("dismiss", tr!("Отмена", "Cancel"), "text")],
     )
 }
 
 /// Which heading of the insert picker a class goes under.
 fn family_heading(family: Family) -> (usize, &'static str) {
     match family {
-        Family::Part => (0, "Детали и модели"),
-        Family::Script | Family::LocalScript | Family::Module => (1, "Скрипты"),
-        Family::Gui => (2, "Интерфейс"),
-        Family::Value => (3, "Значения и события"),
-        Family::Effect => (4, "Свет, звук и эффекты"),
-        Family::Container | Family::Service => (5, "Контейнеры"),
-        Family::Other => (6, "Прочее"),
+        Family::Part => (0, tr!("Детали и модели", "Parts and models")),
+        Family::Script | Family::LocalScript | Family::Module => (1, tr!("Скрипты", "Scripts")),
+        Family::Gui => (2, tr!("Интерфейс", "Interface")),
+        Family::Value => (3, tr!("Значения и события", "Values and events")),
+        Family::Effect => (4, tr!("Свет, звук и эффекты", "Light, sound and effects")),
+        Family::Container | Family::Service => (5, tr!("Контейнеры", "Containers")),
+        Family::Other => (6, tr!("Прочее", "Other")),
     }
 }
 
@@ -153,9 +186,10 @@ pub fn insert_list(query: &str) -> String {
             .filter(|class| class.to_lowercase().contains(&query))
             .collect();
         if found.is_empty() {
-            out.push_str(
+            out.push_str(tr!(
                 "<div class=\"t-body-s muted\" style=\"padding:12px 0\">Такого класса нет</div>",
-            );
+                "<div class=\"t-body-s muted\" style=\"padding:12px 0\">No such class</div>"
+            ));
         }
         for class in found {
             item(&mut out, class);
@@ -167,12 +201,19 @@ pub fn insert_list(query: &str) -> String {
         .iter()
         .filter(|class| COMMON_CLASSES.contains(&class.as_str()))
         .collect();
-    head(&mut out, "Часто используемые", common.len());
+    head(
+        &mut out,
+        tr!("Часто используемые", "Frequently used"),
+        common.len(),
+    );
     for class in &common {
         item(&mut out, class);
     }
     let mut groups: Vec<(usize, &'static str, Vec<&String>)> = Vec::new();
-    for class in all.iter().filter(|class| !COMMON_CLASSES.contains(&class.as_str())) {
+    for class in all
+        .iter()
+        .filter(|class| !COMMON_CLASSES.contains(&class.as_str()))
+    {
         let (order, title) = family_heading(class_icon(class).1);
         match groups.iter_mut().find(|(o, _, _)| *o == order) {
             Some((_, _, list)) => list.push(class),
@@ -197,17 +238,16 @@ pub fn move_dialog(document: &Document, referent: Ref, query: &str) -> String {
         .get(referent)
         .map(|instance| instance.name().to_string())
         .unwrap_or_default();
-    let body = format!(
-        "<div class=\"t-body-s muted\">Куда переместить «{}» вместе со всем, что внутри</div><label class=\"field\"><input id=\"mq\" type=\"search\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Поиск объекта</span></label><div class=\"pick-list\" id=\"mlist\">{}</div>",
+    let body = trf!("<div class=\"t-body-s muted\">Куда переместить «{}» вместе со всем, что внутри</div><label class=\"field\"><input id=\"mq\" type=\"search\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Поиск объекта</span></label><div class=\"pick-list\" id=\"mlist\">{}</div>", "<div class=\"t-body-s muted\">Where to move “{}” with everything inside it</div><label class=\"field\"><input id=\"mq\" type=\"search\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Find an object</span></label><div class=\"pick-list\" id=\"mlist\">{}</div>",
         esc(&name),
         esc(query),
         move_list(document, referent, query)
     );
     dialog(
         Some(s::DRIVE_FILE_MOVE),
-        "Переместить",
+        tr!("Переместить", "Move"),
         &body,
-        &[("dismiss", "Отмена", "text")],
+        &[("dismiss", tr!("Отмена", "Cancel"), "text")],
     )
 }
 
@@ -266,18 +306,21 @@ pub fn move_list(document: &Document, referent: Ref, query: &str) -> String {
                 format!("<span class=\"ps\">{}</span>", esc(&sub))
             },
             if here {
-                "<span class=\"ps\">сейчас здесь</span>"
+                tr!("<span class=\"ps\">сейчас здесь</span>", "<span class=\"ps\">here now</span>")
             } else {
                 ""
             }
         );
     }
     if shown == 0 {
-        out.push_str("<div class=\"t-body-s muted\" style=\"padding:12px 0\">Ничего не нашлось</div>");
+        out.push_str(tr!(
+            "<div class=\"t-body-s muted\" style=\"padding:12px 0\">Ничего не нашлось</div>",
+            "<div class=\"t-body-s muted\" style=\"padding:12px 0\">Nothing found</div>"
+        ));
     } else if more {
-        out.push_str("<div class=\"t-body-s muted\" style=\"padding:12px 0\">Показаны не все — уточните поиск</div>");
+        out.push_str(tr!("<div class=\"t-body-s muted\" style=\"padding:12px 0\">Показаны не все — уточните поиск</div>", "<div class=\"t-body-s muted\" style=\"padding:12px 0\">Not all are shown — refine the search</div>"));
     } else if query.is_empty() {
-        out.push_str("<div class=\"t-body-s muted\" style=\"padding:12px 0\">Объекты глубже — через поиск</div>");
+        out.push_str(tr!("<div class=\"t-body-s muted\" style=\"padding:12px 0\">Объекты глубже — через поиск</div>", "<div class=\"t-body-s muted\" style=\"padding:12px 0\">Deeper objects — use the search</div>"));
     }
     out
 }
@@ -307,7 +350,10 @@ pub fn text_dialog(icon_path: &str, title: &str, label: &str, value: &str, ok: &
         Some(icon_path),
         title,
         &body,
-        &[("dismiss", "Отмена", "text"), (ok, "Готово", "filled")],
+        &[
+            ("dismiss", tr!("Отмена", "Cancel"), "text"),
+            (ok, tr!("Готово", "Done"), "filled"),
+        ],
     )
 }
 
@@ -322,11 +368,9 @@ pub fn value_dialog(
 ) -> String {
     let mut body = String::new();
     if let Some(name) = attribute {
-        let _ = write!(
-            body,
-            "<label class=\"field\"><input id=\"pn\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Имя атрибута</span></label>",
+        let _ = write!(body, "{}", trf!("<label class=\"field\"><input id=\"pn\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Имя атрибута</span></label>", "<label class=\"field\"><input id=\"pn\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Attribute name</span></label>",
             esc(name)
-        );
+        ));
     }
     let fields = props::fields(value);
     if *edit == Edit::Color {
@@ -337,10 +381,8 @@ pub fn value_dialog(
                 let _ = write!(hex, "{byte:02x}");
                 hex
             });
-        let _ = write!(
-            body,
-            "<label class=\"color-pick\"><input id=\"pc\" type=\"color\" value=\"{hex}\"><span>Палитра</span></label>"
-        );
+        let _ = write!(body, "{}", trf!("<label class=\"color-pick\"><input id=\"pc\" type=\"color\" value=\"{hex}\"><span>Палитра</span></label>", "<label class=\"color-pick\"><input id=\"pc\" type=\"color\" value=\"{hex}\"><span>Palette</span></label>"
+        ));
     }
     let labels = edit.labels();
     let grid = labels.len() > 1;
@@ -365,19 +407,20 @@ pub fn value_dialog(
         body.push_str("</div>");
     }
     if *edit == Edit::Content {
-        body.push_str(
+        body.push_str(tr!(
             "<div class=\"t-body-s muted\">Число — это id ассета: 123 → rbxassetid://123</div>",
-        );
+            "<div class=\"t-body-s muted\">A number is an asset id: 123 → rbxassetid://123</div>"
+        ));
     }
     body.push_str("<div class=\"field-error\" id=\"perr\" hidden></div>");
     let mut actions: Vec<(&str, &str, &str)> = Vec::new();
     if attribute.is_some() {
-        actions.push(("attr-del", "Удалить", "text danger"));
+        actions.push(("attr-del", tr!("Удалить", "Delete"), "text danger"));
     } else if can_reset {
-        actions.push(("prop-reset", "По умолчанию", "text"));
+        actions.push(("prop-reset", tr!("По умолчанию", "Default"), "text"));
     }
-    actions.push(("dismiss", "Отмена", "text"));
-    actions.push(("prop-ok", "Готово", "filled"));
+    actions.push(("dismiss", tr!("Отмена", "Cancel"), "text"));
+    actions.push(("prop-ok", tr!("Готово", "Done"), "filled"));
     dialog(None, title, &body, &actions)
 }
 
@@ -398,9 +441,9 @@ pub fn enum_dialog(title: &str, enum_name: &str, current: Option<u32>, can_reset
     body.push_str("</div>");
     let mut actions: Vec<(&str, &str, &str)> = Vec::new();
     if can_reset {
-        actions.push(("prop-reset", "По умолчанию", "text"));
+        actions.push(("prop-reset", tr!("По умолчанию", "Default"), "text"));
     }
-    actions.push(("dismiss", "Отмена", "text"));
+    actions.push(("dismiss", tr!("Отмена", "Cancel"), "text"));
     dialog(None, title, &body, &actions)
 }
 
@@ -414,9 +457,13 @@ pub fn attribute_types() -> Vec<(&'static str, &'static str, Variant)> {
         z: 0.0,
     };
     vec![
-        ("string", "Текст", Variant::String(String::new())),
-        ("number", "Число", Variant::Float64(0.0)),
-        ("boolean", "Да/нет", Variant::Bool(false)),
+        (
+            "string",
+            tr!("Текст", "Text"),
+            Variant::String(String::new()),
+        ),
+        ("number", tr!("Число", "Number"), Variant::Float64(0.0)),
+        ("boolean", tr!("Да/нет", "Yes/no"), Variant::Bool(false)),
         ("Vector3", "Vector3", Variant::Vector3(zero3)),
         (
             "Vector2",
@@ -472,8 +519,7 @@ pub fn attribute_types() -> Vec<(&'static str, &'static str, Variant)> {
 
 /// A new attribute: its name and kind.
 pub fn attribute_add_dialog(name: &str, kind: usize) -> String {
-    let mut body = format!(
-        "<label class=\"field\"><input id=\"pn\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Имя</span></label><div class=\"type-chips\">",
+    let mut body = trf!("<label class=\"field\"><input id=\"pn\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Имя</span></label><div class=\"type-chips\">", "<label class=\"field\"><input id=\"pn\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">Name</span></label><div class=\"type-chips\">",
         esc(name)
     );
     for (index, (_, label, _)) in attribute_types().iter().enumerate() {
@@ -487,11 +533,11 @@ pub fn attribute_add_dialog(name: &str, kind: usize) -> String {
     body.push_str("</div><div class=\"field-error\" id=\"perr\" hidden></div>");
     dialog(
         Some(s::DATA_OBJECT),
-        "Новый атрибут",
+        tr!("Новый атрибут", "New attribute"),
         &body,
         &[
-            ("dismiss", "Отмена", "text"),
-            ("attr-add-ok", "Добавить", "filled"),
+            ("dismiss", tr!("Отмена", "Cancel"), "text"),
+            ("attr-add-ok", tr!("Добавить", "Add"), "filled"),
         ],
     )
 }
@@ -512,7 +558,10 @@ mod tests {
         // Services are not offered.
         assert!(!insert_list("Workspace").contains("data-key=\"Workspace\""));
         // Nothing is cut off: every insertable class is in the full list.
-        assert_eq!(all.matches("data-act=\"ins-class\"").count(), insertable_classes().len());
+        assert_eq!(
+            all.matches("data-act=\"ins-class\"").count(),
+            insertable_classes().len()
+        );
         assert!(insertable_classes().len() > 200);
         assert!(all.contains("Прочее") && all.contains("Интерфейс"));
     }
@@ -525,8 +574,7 @@ mod tests {
         dom.new_instance("Part", "Wheel", Some(model));
         dom.new_instance("Folder", "Bin", Some(workspace));
         dom.new_instance("ReplicatedStorage", "ReplicatedStorage", None);
-        let document =
-            Document::open("p.rbxl", &rbx_binary::serialize(&dom).unwrap()).unwrap();
+        let document = Document::open("p.rbxl", &rbx_binary::serialize(&dom).unwrap()).unwrap();
         let ws = document.dom().root_refs()[0];
         let car = document.dom().get(ws).unwrap().children()[0];
         let html = move_list(&document, car, "");

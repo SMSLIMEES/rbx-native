@@ -1,4 +1,4 @@
-# RBX Explorer на Android
+# RobloxExplorer на Android
 
 Приложение для телефона, которое открывает файлы Roblox (`.rbxl`, `.rbxm`,
 `.rbxlx`, `.rbxmx`) **без 3D-мира**: только иерархия Explorer, свойства

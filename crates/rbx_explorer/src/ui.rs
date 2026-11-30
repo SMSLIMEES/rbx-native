@@ -40,11 +40,11 @@ pub(crate) fn icon_btn(act: &str, path: &str, label: &str, extra: &str) -> Strin
 /// "Место · бинарный · 4,2 МБ".
 pub fn describe_file(kind: Kind, format: Format, bytes: usize) -> String {
     let kind = match kind {
-        Kind::Place => "Место",
-        Kind::Model => "Модель",
+        Kind::Place => tr!("Место", "Place"),
+        Kind::Model => tr!("Модель", "Model"),
     };
     let format = match format {
-        Format::Binary => "бинарный",
+        Format::Binary => tr!("бинарный", "binary"),
         Format::Xml => "XML",
     };
     format!("{kind} · {format} · {}", human_bytes(bytes))
@@ -71,26 +71,43 @@ fn file_icon(name: &str) -> &'static str {
 pub fn home(recents: &[Recent], theme_icon: &str, cloud: &CloudState) -> String {
     let mut out = String::new();
     out.push_str("<section class=\"screen\" data-screen=\"home\"><header class=\"top-bar medium\"><div class=\"row\">");
-    out.push_str(&icon_btn("theme", theme_icon, "Тема", ""));
-    out.push_str(&icon_btn("about", s::INFO, "О приложении", ""));
-    out.push_str("</div><div class=\"headline\">RBX Explorer</div></header>");
+    out.push_str(&icon_btn("theme", theme_icon, tr!("Тема", "Theme"), ""));
+    out.push_str(&icon_btn(
+        "settings",
+        s::SETTINGS,
+        tr!("Настройки", "Settings"),
+        "",
+    ));
+    out.push_str(&icon_btn(
+        "about",
+        s::INFO,
+        tr!("О приложении", "About"),
+        "",
+    ));
+    out.push_str("</div><div class=\"headline brand\">");
+    out.push_str(crate::icons::LOGO);
+    out.push_str("RobloxExplorer</div></header>");
     out.push_str("<div class=\"scroll\"><div class=\"home\"><div class=\"hero\">");
     let _ = write!(
         out,
         "<div class=\"art\">{}</div>",
         svg(s::ACCOUNT_TREE_FILL, "")
     );
-    out.push_str("<h2>Открыть место или модель</h2>");
-    out.push_str("<p>Иерархия Explorer, свойства объектов и редактор скриптов Luau — прямо на телефоне. Без 3D, только структура и код.</p>");
+    out.push_str(tr!(
+        "<h2>Открыть место или модель</h2>",
+        "<h2>Open a place or model</h2>"
+    ));
+    out.push_str(tr!("<p>Иерархия Explorer, свойства объектов и редактор скриптов Luau — прямо на телефоне. Без 3D, только структура и код.</p>", "<p>The Explorer hierarchy, object properties and a Luau script editor — right on your phone. No 3D, just structure and code.</p>"));
     out.push_str("<div class=\"chips\"><span class=\"chip\">.rbxl</span><span class=\"chip\">.rbxm</span><span class=\"chip\">.rbxlx</span><span class=\"chip\">.rbxmx</span></div>");
-    let _ = write!(
-        out,
-        "<div class=\"actions\"><button class=\"btn filled large has-icon st\" data-act=\"pick\">{}Выбрать файл</button></div></div>",
+    let _ = write!(out, "{}", trf!("<div class=\"actions\"><button class=\"btn filled large has-icon st\" data-act=\"pick\">{}Выбрать файл</button></div></div>", "<div class=\"actions\"><button class=\"btn filled large has-icon st\" data-act=\"pick\">{}Choose file</button></div></div>",
         icon(s::FOLDER_OPEN)
-    );
+    ));
     out.push_str(&home_cloud_card(cloud));
     if !recents.is_empty() {
-        out.push_str("<div class=\"section-title\">Недавние</div><div class=\"list card\">");
+        out.push_str(tr!(
+            "<div class=\"section-title\">Недавние</div><div class=\"list card\">",
+            "<div class=\"section-title\">Recent</div><div class=\"list card\">"
+        ));
         for recent in recents {
             let _ = write!(
                 out,
@@ -104,11 +121,9 @@ pub fn home(recents: &[Recent], theme_icon: &str, cloud: &CloudState) -> String 
         }
         out.push_str("</div>");
     } else {
-        let _ = write!(
-            out,
-            "<div class=\"list card\"><div class=\"li two\"><span class=\"lead\">{}</span><span class=\"txt\"><div class=\"head\">Совет</div><div class=\"sup\" style=\"white-space:normal\">Файл можно открыть и из файлового менеджера, Telegram или Диска: «Открыть с помощью» → RBX Explorer.</div></span></div></div>",
+        let _ = write!(out, "{}", trf!("<div class=\"list card\"><div class=\"li two\"><span class=\"lead\">{}</span><span class=\"txt\"><div class=\"head\">Совет</div><div class=\"sup\" style=\"white-space:normal\">Файл можно открыть и из файлового менеджера, Telegram или Диска: «Открыть с помощью» → RobloxExplorer.</div></span></div></div>", "<div class=\"list card\"><div class=\"li two\"><span class=\"lead\">{}</span><span class=\"txt\"><div class=\"head\">Tip</div><div class=\"sup\" style=\"white-space:normal\">You can also open a file from a file manager, Telegram or Drive: “Open with” → RobloxExplorer.</div></span></div></div>",
             icon(s::HISTORY)
-        );
+        ));
     }
     out.push_str("</div></div></section>");
     out
@@ -118,8 +133,12 @@ pub fn home(recents: &[Recent], theme_icon: &str, cloud: &CloudState) -> String 
 fn home_cloud_card(cloud: &CloudState) -> String {
     let (head, sup) = if !cloud.available {
         (
-            "Плейсы Roblox".to_string(),
-            "Доступно в приложении для Android".to_string(),
+            tr!("Плейсы Roblox", "Roblox places").to_string(),
+            tr!(
+                "Доступно в приложении для Android",
+                "Available in the Android app"
+            )
+            .to_string(),
         )
     } else if cloud.connected {
         let user = cloud.user_label();
@@ -132,16 +151,23 @@ fn home_cloud_card(cloud: &CloudState) -> String {
         }
         (
             if user.is_empty() {
-                "Мои плейсы в Roblox".to_string()
+                tr!("Мои плейсы в Roblox", "My Roblox places").to_string()
             } else {
                 user
             },
-            format!("Аккаунт подключён · {places}"),
+            trf!(
+                "Аккаунт подключён · {places}",
+                "Account connected · {places}"
+            ),
         )
     } else {
         (
-            "Мои плейсы в Roblox".to_string(),
-            "Подключите аккаунт: открывайте, сохраняйте и публикуйте".to_string(),
+            tr!("Мои плейсы в Roblox", "My Roblox places").to_string(),
+            tr!(
+                "Подключите аккаунт: открывайте, сохраняйте и публикуйте",
+                "Connect an account: open, save and publish"
+            )
+            .to_string(),
         )
     };
     format!(
@@ -170,15 +196,15 @@ pub fn cloud_screen(cloud: &CloudState, view: &CloudView) -> String {
             "cloud-back"
         },
         s::ARROW_BACK,
-        "Назад",
+        tr!("Назад", "Back"),
         " on-surface",
     ));
     let subtitle = if view.adding {
-        "Новый аккаунт".to_string()
+        tr!("Новый аккаунт", "New account").to_string()
     } else if cloud.connected {
         cloud.user_label()
     } else {
-        "Вход".to_string()
+        tr!("Вход", "Sign in").to_string()
     };
     let _ = write!(
         out,
@@ -186,8 +212,18 @@ pub fn cloud_screen(cloud: &CloudState, view: &CloudView) -> String {
         esc(&subtitle)
     );
     if cloud.connected && !adding {
-        out.push_str(&icon_btn("cloud-refresh", s::REFRESH, "Обновить", ""));
-        out.push_str(&icon_btn("cloud-menu", s::MORE_VERT, "Ещё", ""));
+        out.push_str(&icon_btn(
+            "cloud-refresh",
+            s::REFRESH,
+            tr!("Обновить", "Refresh"),
+            "",
+        ));
+        out.push_str(&icon_btn(
+            "cloud-menu",
+            s::MORE_VERT,
+            tr!("Ещё", "More"),
+            "",
+        ));
     }
     out.push_str("</header>");
     if cloud.busy {
@@ -203,11 +239,9 @@ pub fn cloud_screen(cloud: &CloudState, view: &CloudView) -> String {
         );
     }
     if !cloud.available {
-        let _ = write!(
-            out,
-            "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Только в приложении для Android</div><div>Браузер не пускает страницу к серверам Roblox. Установите RBX Explorer на телефон — там можно войти в аккаунт.</div></div>",
+        let _ = write!(out, "{}", trf!("<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Только в приложении для Android</div><div>Браузер не пускает страницу к серверам Roblox. Установите RobloxExplorer на телефон — там можно войти в аккаунт.</div></div>", "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Only in the Android app</div><div>The browser doesn't let the page reach Roblox servers. Install RobloxExplorer on your phone — you can sign in there.</div></div>",
             icon(s::CLOUD_OFF)
-        );
+        ));
     } else if adding {
         out.push_str(&cloud_setup(cloud.busy, view.adding));
     } else {
@@ -225,16 +259,17 @@ pub fn cloud_screen(cloud: &CloudState, view: &CloudView) -> String {
 /// The active account, tapped to switch or add one.
 fn account_bar(cloud: &CloudState) -> String {
     let how = if cloud.is_cookie() {
-        "Вход в Roblox".to_string()
+        tr!("Вход в Roblox", "Roblox sign-in").to_string()
     } else if cloud.key_name.is_empty() {
-        "API-ключ".to_string()
+        tr!("API-ключ", "API key").to_string()
     } else {
-        format!("API-ключ «{}»", cloud.key_name)
+        trf!("API-ключ «{}»", "API key “{}”", cloud.key_name)
     };
     let others = cloud.accounts.len().saturating_sub(1);
     let sup = if others > 0 {
-        format!(
+        trf!(
             "{how} · ещё {}",
+            "{how} · {} more",
             plural(others, "аккаунт", "аккаунта", "аккаунтов")
         )
     } else {
@@ -244,7 +279,7 @@ fn account_bar(cloud: &CloudState) -> String {
     format!(
         "<div class=\"list card\"><button class=\"li two st\" data-act=\"cloud-accounts\"><span class=\"lead\">{}</span><span class=\"txt\"><div class=\"head\">{}</div><div class=\"sup\">{}</div></span><span class=\"trail\">{}</span></button></div>",
         icon(s::ACCOUNT_CIRCLE),
-        esc(if label.is_empty() { "Аккаунт" } else { &label }),
+        esc(if label.is_empty() { tr!("Аккаунт", "Account") } else { &label }),
         esc(&sup),
         icon(s::SWITCH_ACCOUNT)
     )
@@ -254,51 +289,50 @@ fn account_bar(cloud: &CloudState) -> String {
 fn cloud_setup(busy: bool, adding: bool) -> String {
     let mut out = String::new();
     let disabled = if busy { " disabled" } else { "" };
-    let _ = write!(
-        out,
-        "<div class=\"hero tonal\"><div class=\"art\">{}</div><h2>{}</h2><p>Открывайте свои плейсы — приватные, архивные, общие и плейсы групп, — правьте их и публикуйте обратно без компьютера.</p></div>",
+    let _ = write!(out, "{}", trf!("<div class=\"hero tonal\"><div class=\"art\">{}</div><h2>{}</h2><p>Открывайте свои плейсы — приватные, архивные, общие и плейсы групп, — правьте их и публикуйте обратно без компьютера.</p></div>", "<div class=\"hero tonal\"><div class=\"art\">{}</div><h2>{}</h2><p>Open your places — private, archived, shared and group places — edit them and publish them back without a computer.</p></div>",
         svg(s::CLOUD_FILL, ""),
-        if adding { "Ещё один аккаунт" } else { "Войдите в Roblox" }
-    );
+        if adding { tr!("Ещё один аккаунт", "Another account") } else { tr!("Войдите в Roblox", "Sign in to Roblox") }
+    ));
     let _ = write!(
         out,
         "<div class=\"actions-row\"><button class=\"btn filled large has-icon st\" data-act=\"cloud-login\"{disabled}>{}{}</button></div>",
         icon(s::LOGIN),
-        if busy { "Вхожу…" } else { "Войти через roblox.com" }
+        if busy { tr!("Вхожу…", "Signing in…") } else { tr!("Войти через roblox.com", "Sign in with roblox.com") }
     );
-    out.push_str("<p class=\"note\">Откроется обычная страница входа Roblox. Пароль вводится на ней и в приложение не попадает: оно берёт только cookie сеанса (.ROBLOSECURITY), шифрует его и хранит на этом телефоне. С этим cookie приложение видит все ваши плейсы и группы. Выйти можно в меню «Ещё», а сбросить все сеансы — в настройках безопасности Roblox.</p>");
+    out.push_str(tr!("<p class=\"note\">Откроется обычная страница входа Roblox. Пароль вводится на ней и в приложение не попадает: оно берёт только cookie сеанса (.ROBLOSECURITY), шифрует его и хранит на этом телефоне. С этим cookie приложение видит все ваши плейсы и группы. Выйти можно в меню «Ещё», а сбросить все сеансы — в настройках безопасности Roblox.</p>", "<p class=\"note\">The regular Roblox sign-in page opens. You type your password there and it never reaches the app: the app only takes the session cookie (.ROBLOSECURITY), encrypts it and keeps it on this phone. With this cookie the app sees all your places and groups. Sign out in the “More” menu; reset all sessions in Roblox security settings.</p>"));
 
-    out.push_str("<details class=\"card more\"><summary>Вставить cookie вручную</summary>");
-    out.push_str("<p class=\"note\">Если вход на странице не получается: войдите на roblox.com в браузере компьютера, скопируйте значение cookie <b>.ROBLOSECURITY</b> (инструменты разработчика → Application → Cookies) и вставьте сюда. Никому не передавайте его — это доступ к аккаунту.</p>");
-    let _ = write!(
-        out,
-        "<label class=\"field\"><input id=\"cloud-cookie\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"_|WARNING:-DO-NOT-SHARE-THIS…\"{disabled}><span class=\"lbl\">.ROBLOSECURITY</span></label><div class=\"actions-row\"><button class=\"btn tonal has-icon st\" data-act=\"cloud-connect-cookie\"{disabled}>{}Войти</button></div></details>",
+    out.push_str(tr!(
+        "<details class=\"card more\"><summary>Вставить cookie вручную</summary>",
+        "<details class=\"card more\"><summary>Paste the cookie manually</summary>"
+    ));
+    out.push_str(tr!("<p class=\"note\">Если вход на странице не получается: войдите на roblox.com в браузере компьютера, скопируйте значение cookie <b>.ROBLOSECURITY</b> (инструменты разработчика → Application → Cookies) и вставьте сюда. Никому не передавайте его — это доступ к аккаунту.</p>", "<p class=\"note\">If signing in on the page doesn't work: sign in at roblox.com in a desktop browser, copy the value of the <b>.ROBLOSECURITY</b> cookie (developer tools → Application → Cookies) and paste it here. Never share it — it gives access to your account.</p>"));
+    let _ = write!(out, "{}", trf!("<label class=\"field\"><input id=\"cloud-cookie\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"_|WARNING:-DO-NOT-SHARE-THIS…\"{disabled}><span class=\"lbl\">.ROBLOSECURITY</span></label><div class=\"actions-row\"><button class=\"btn tonal has-icon st\" data-act=\"cloud-connect-cookie\"{disabled}>{}Войти</button></div></details>", "<label class=\"field\"><input id=\"cloud-cookie\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"_|WARNING:-DO-NOT-SHARE-THIS…\"{disabled}><span class=\"lbl\">.ROBLOSECURITY</span></label><div class=\"actions-row\"><button class=\"btn tonal has-icon st\" data-act=\"cloud-connect-cookie\"{disabled}>{}Sign in</button></div></details>",
         icon(s::LOGIN)
-    );
+    ));
 
-    out.push_str("<details class=\"card more\"><summary>API-ключ Open Cloud</summary><ol>");
-    out.push_str("<li>Откройте <b>Creator Dashboard → Open Cloud → API Keys</b> и нажмите <b>Create API Key</b>.</li>");
-    out.push_str("<li>В <b>Access Permissions</b> добавьте:<ul><li><b>universe-places</b> → <b>Write</b>, выберите свои игры — это сохранение и публикация;</li><li><b>legacy-asset</b> → <b>Manage</b> — это скачивание плейсов.</li></ul></li>");
-    out.push_str(
+    out.push_str(tr!(
+        "<details class=\"card more\"><summary>API-ключ Open Cloud</summary><ol>",
+        "<details class=\"card more\"><summary>Open Cloud API key</summary><ol>"
+    ));
+    out.push_str(tr!("<li>Откройте <b>Creator Dashboard → Open Cloud → API Keys</b> и нажмите <b>Create API Key</b>.</li>", "<li>Open <b>Creator Dashboard → Open Cloud → API Keys</b> and tap <b>Create API Key</b>.</li>"));
+    out.push_str(tr!("<li>В <b>Access Permissions</b> добавьте:<ul><li><b>universe-places</b> → <b>Write</b>, выберите свои игры — это сохранение и публикация;</li><li><b>legacy-asset</b> → <b>Manage</b> — это скачивание плейсов.</li></ul></li>", "<li>Under <b>Access Permissions</b> add:<ul><li><b>universe-places</b> → <b>Write</b>, pick your games — this is saving and publishing;</li><li><b>legacy-asset</b> → <b>Manage</b> — this is downloading places.</li></ul></li>"));
+    out.push_str(tr!(
         "<li>Нажмите <b>Save &amp; Generate key</b>, скопируйте ключ и вставьте его ниже.</li>",
-    );
+        "<li>Tap <b>Save &amp; Generate key</b>, copy the key and paste it below.</li>"
+    ));
     out.push_str("</ol>");
-    let _ = write!(
-        out,
-        "<button class=\"btn text has-icon st\" data-act=\"cloud-dashboard\">{}Открыть Creator Dashboard</button>",
+    let _ = write!(out, "{}", trf!("<button class=\"btn text has-icon st\" data-act=\"cloud-dashboard\">{}Открыть Creator Dashboard</button>", "<button class=\"btn text has-icon st\" data-act=\"cloud-dashboard\">{}Open Creator Dashboard</button>",
         icon(s::OPEN_IN_NEW)
-    );
-    let _ = write!(
-        out,
-        "<label class=\"field\"><input id=\"cloud-key\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Вставьте ключ\"{disabled}><span class=\"lbl\">API-ключ</span></label>"
-    );
+    ));
+    let _ = write!(out, "{}", trf!("<label class=\"field\"><input id=\"cloud-key\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Вставьте ключ\"{disabled}><span class=\"lbl\">API-ключ</span></label>", "<label class=\"field\"><input id=\"cloud-key\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Paste the key\"{disabled}><span class=\"lbl\">API key</span></label>"
+    ));
     let _ = write!(
         out,
         "<div class=\"actions-row\"><button class=\"btn tonal has-icon st\" data-act=\"cloud-connect\"{disabled}>{}{}</button></div>",
         icon(s::KEY),
-        if busy { "Проверяю ключ…" } else { "Подключить ключ" }
+        if busy { tr!("Проверяю ключ…", "Checking the key…") } else { tr!("Подключить ключ", "Connect key") }
     );
-    out.push_str("<p class=\"note\">Ключ видит только игры, выбранные в его разрешениях, зато не даёт доступа к остальному аккаунту. Публикация с ключом умеет «Сохранить» отдельно от «Опубликовать».</p></details>");
+    out.push_str(tr!("<p class=\"note\">Ключ видит только игры, выбранные в его разрешениях, зато не даёт доступа к остальному аккаунту. Публикация с ключом умеет «Сохранить» отдельно от «Опубликовать».</p></details>", "<p class=\"note\">A key sees only the games chosen in its permissions, but gives no access to the rest of the account. Publishing with a key can “Save” separately from “Publish”.</p></details>"));
     out
 }
 
@@ -310,10 +344,10 @@ fn cookie_places(cloud: &CloudState, view: &CloudView) -> String {
         _ => cloud.section(section).count(),
     };
     for (section, label, path) in [
-        (Section::Own, "Мои", s::PERSON),
-        (Section::Shared, "Общие", s::FOLDER_SHARED),
-        (Section::Archived, "Архив", s::ARCHIVE),
-        (Section::Groups, "Группы", s::GROUPS),
+        (Section::Own, tr!("Мои", "Mine"), s::PERSON),
+        (Section::Shared, tr!("Общие", "Shared"), s::FOLDER_SHARED),
+        (Section::Archived, tr!("Архив", "Archive"), s::ARCHIVE),
+        (Section::Groups, tr!("Группы", "Groups"), s::GROUPS),
     ] {
         let on = view.section == section;
         let _ = write!(
@@ -333,19 +367,20 @@ fn cookie_places(cloud: &CloudState, view: &CloudView) -> String {
             .and_then(|id| cloud.groups.iter().find(|group| &group.id == id))
         {
             Some(group) => {
-                let _ = write!(
-                    out,
-                    "<div class=\"group-head\"><button class=\"btn text has-icon st\" data-act=\"cloud-group-back\">{}Группы</button><span>{}</span></div>",
+                let _ = write!(out, "{}", trf!("<div class=\"group-head\"><button class=\"btn text has-icon st\" data-act=\"cloud-group-back\">{}Группы</button><span>{}</span></div>", "<div class=\"group-head\"><button class=\"btn text has-icon st\" data-act=\"cloud-group-back\">{}Groups</button><span>{}</span></div>",
                     icon(s::ARROW_BACK),
                     esc(&group.name)
-                );
+                ));
                 if !group.loaded {
-                    out.push_str("<div class=\"empty\"><div>Загружаю игры группы…</div></div>");
+                    out.push_str(tr!(
+                        "<div class=\"empty\"><div>Загружаю игры группы…</div></div>",
+                        "<div class=\"empty\"><div>Loading the group's games…</div></div>"
+                    ));
                 } else if group.universes.is_empty() {
                     let _ = write!(
                         out,
-                        "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">В группе нет игр</div></div>",
-                        icon(s::GROUPS)
+                        "{}",
+                        trf!("<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">В группе нет игр</div></div>", "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">The group has no games</div></div>", icon(s::GROUPS))
                     );
                 } else {
                     out.push_str(&universe_cards(group.universes.iter()));
@@ -355,8 +390,8 @@ fn cookie_places(cloud: &CloudState, view: &CloudView) -> String {
                 if cloud.groups.is_empty() {
                     let _ = write!(
                         out,
-                        "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Групп нет</div><div>Здесь появляются группы, где вам можно редактировать игры.</div></div>",
-                        icon(s::GROUPS)
+                        "{}",
+                        trf!("<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Групп нет</div><div>Здесь появляются группы, где вам можно редактировать игры.</div></div>", "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">No groups</div><div>Groups where you may edit games appear here.</div></div>", icon(s::GROUPS))
                     );
                 } else {
                     out.push_str("<div class=\"list card\">");
@@ -385,13 +420,25 @@ fn cookie_places(cloud: &CloudState, view: &CloudView) -> String {
             if list.is_empty() {
                 let (title, text) = match section {
                     Section::Shared => (
-                        "Общих игр нет",
-                        "Здесь игры, в которые вас добавили редактором (Team Create).",
+                        tr!("Общих игр нет", "No shared games"),
+                        tr!(
+                            "Здесь игры, в которые вас добавили редактором (Team Create).",
+                            "Games you were added to as an editor (Team Create) appear here."
+                        ),
                     ),
-                    Section::Archived => ("Архив пуст", "Здесь игры, убранные в архив."),
+                    Section::Archived => (
+                        tr!("Архив пуст", "The archive is empty"),
+                        tr!(
+                            "Здесь игры, убранные в архив.",
+                            "Archived games appear here."
+                        ),
+                    ),
                     _ => (
-                        "Игр пока нет",
-                        "Создайте игру в Roblox Studio — она появится здесь.",
+                        tr!("Игр пока нет", "No games yet"),
+                        tr!(
+                            "Создайте игру в Roblox Studio — она появится здесь.",
+                            "Create a game in Roblox Studio — it will appear here."
+                        ),
                     ),
                 };
                 let _ = write!(
@@ -404,11 +451,9 @@ fn cookie_places(cloud: &CloudState, view: &CloudView) -> String {
             }
         }
     }
-    let _ = write!(
-        out,
-        "<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Открыть плейс по ID</button></div>",
+    let _ = write!(out, "{}", trf!("<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Открыть плейс по ID</button></div>", "<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Open a place by ID</button></div>",
         icon(s::ADD)
-    );
+    ));
     out
 }
 
@@ -436,11 +481,11 @@ fn universe_cards<'a>(universes: impl Iterator<Item = &'a Universe>) -> String {
             );
         }
         if universe.places.is_empty() {
-            out.push_str("<div class=\"li\"><span class=\"txt\"><div class=\"sup\">Плейсы не найдены</div></span></div>");
+            out.push_str(tr!("<div class=\"li\"><span class=\"txt\"><div class=\"sup\">Плейсы не найдены</div></span></div>", "<div class=\"li\"><span class=\"txt\"><div class=\"sup\">No places found</div></span></div>"));
         }
         for place in &universe.places {
             let detail = if place.root {
-                format!("Стартовый плейс · ID {}", place.id)
+                trf!("Стартовый плейс · ID {}", "Start place · ID {}", place.id)
             } else {
                 format!("ID {}", place.id)
             };
@@ -465,41 +510,40 @@ fn cloud_places(cloud: &CloudState) -> String {
     let mut out = String::new();
     let mut missing = Vec::new();
     if !cloud.can_download {
-        missing.push("<b>legacy-asset → Manage</b> (без него плейсы не скачать)");
+        missing.push(tr!(
+            "<b>legacy-asset → Manage</b> (без него плейсы не скачать)",
+            "<b>legacy-asset → Manage</b> (needed to download places)"
+        ));
     }
     if !cloud.can_publish {
-        missing.push("<b>universe-places → Write</b> (без него не сохранить и не опубликовать)");
+        missing.push(tr!(
+            "<b>universe-places → Write</b> (без него не сохранить и не опубликовать)",
+            "<b>universe-places → Write</b> (needed to save and publish)"
+        ));
     }
     if !missing.is_empty() {
-        let _ = write!(
-            out,
-            "<div class=\"banner\">{}<span>Ключу не хватает прав: {}. Добавьте их ключу в Creator Dashboard и нажмите «Обновить».</span></div>",
+        let _ = write!(out, "{}", trf!("<div class=\"banner\">{}<span>Ключу не хватает прав: {}. Добавьте их ключу в Creator Dashboard и нажмите «Обновить».</span></div>", "<div class=\"banner\">{}<span>The key lacks permissions: {}. Add them to the key in Creator Dashboard and tap “Refresh”.</span></div>",
             icon(s::INFO),
             missing.join(", ")
-        );
+        ));
     }
     if cloud.universes.is_empty() {
-        let _ = write!(
-            out,
-            "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Игр пока не видно</div><div>Ключ не ограничен конкретными играми, или у вас их нет. Выберите игры в разрешении <b>universe-places</b> ключа — или добавьте плейс по его ID. Чтобы видеть все игры, архив, общие и групповые, войдите через roblox.com («Ещё» → «Добавить аккаунт»).</div><button class=\"btn tonal has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>",
+        let _ = write!(out, "{}", trf!("<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Игр пока не видно</div><div>Ключ не ограничен конкретными играми, или у вас их нет. Выберите игры в разрешении <b>universe-places</b> ключа — или добавьте плейс по его ID. Чтобы видеть все игры, архив, общие и групповые, войдите через roblox.com («Ещё» → «Добавить аккаунт»).</div><button class=\"btn tonal has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>", "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">No games visible yet</div><div>The key isn't limited to specific games, or you have none. Pick games in the key's <b>universe-places</b> permission — or add a place by its ID. To see all games, including archived, shared and group ones, sign in with roblox.com (“More” → “Add account”).</div><button class=\"btn tonal has-icon st\" data-act=\"cloud-add\">{}Add a place by ID</button></div>",
             icon(s::ROCKET_LAUNCH),
             icon(s::ADD)
-        );
+        ));
         return out;
     }
     out.push_str(&universe_cards(cloud.universes.iter()));
-    let _ = write!(
-        out,
-        "<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>",
+    let _ = write!(out, "{}", trf!("<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>", "<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Add a place by ID</button></div>",
         icon(s::ADD)
-    );
+    ));
     out
 }
 
 /// The spinner shown while a file parses.
 pub fn loading(name: &str) -> String {
-    format!(
-        "<section class=\"screen\"><div class=\"loading\"><svg class=\"spinner\" viewBox=\"0 0 48 48\"><circle cx=\"24\" cy=\"24\" r=\"20\"/></svg><div>Открываю {}…</div></div></section>",
+    trf!("<section class=\"screen\"><div class=\"loading\"><svg class=\"spinner\" viewBox=\"0 0 48 48\"><circle cx=\"24\" cy=\"24\" r=\"20\"/></svg><div>Открываю {}…</div></div></section>", "<section class=\"screen\"><div class=\"loading\"><svg class=\"spinner\" viewBox=\"0 0 48 48\"><circle cx=\"24\" cy=\"24\" r=\"20\"/></svg><div>Opening {}…</div></div></section>",
         esc(name)
     )
 }
@@ -519,8 +563,8 @@ pub fn doc_titles(document: &Document) -> String {
         ""
     };
     let kind = match document.kind() {
-        Kind::Place => "Место",
-        Kind::Model => "Модель",
+        Kind::Place => tr!("Место", "Place"),
+        Kind::Model => tr!("Модель", "Model"),
     };
     format!(
         "<div class=\"title\">{}{dirty}</div><div class=\"subtitle\">{kind} · {}</div>",
@@ -539,7 +583,7 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
     out.push_str(&icon_btn(
         "close-doc",
         s::ARROW_BACK,
-        "Закрыть",
+        tr!("Закрыть", "Close"),
         " on-surface",
     ));
     let _ = write!(
@@ -547,20 +591,18 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
         "<div class=\"titles\" id=\"doc-titles\">{}</div>",
         doc_titles(document)
     );
-    let _ = write!(
-        out,
-        "<button class=\"icon-btn st\" id=\"doc-undo\" data-act=\"doc-undo\" aria-label=\"Отменить\" title=\"Отменить\"{}>{}</button><button class=\"icon-btn st\" id=\"doc-redo\" data-act=\"doc-redo\" aria-label=\"Повторить\" title=\"Повторить\"{}>{}</button>",
+    let _ = write!(out, "{}", trf!("<button class=\"icon-btn st\" id=\"doc-undo\" data-act=\"doc-undo\" aria-label=\"Отменить\" title=\"Отменить\"{}>{}</button><button class=\"icon-btn st\" id=\"doc-redo\" data-act=\"doc-redo\" aria-label=\"Повторить\" title=\"Повторить\"{}>{}</button>", "<button class=\"icon-btn st\" id=\"doc-undo\" data-act=\"doc-undo\" aria-label=\"Undo\" title=\"Undo\"{}>{}</button><button class=\"icon-btn st\" id=\"doc-redo\" data-act=\"doc-redo\" aria-label=\"Redo\" title=\"Redo\"{}>{}</button>",
         if document.can_undo() { "" } else { " disabled" },
         icon(s::UNDO),
         if document.can_redo() { "" } else { " hidden" },
         icon(s::REDO)
-    );
-    out.push_str(&icon_btn("save", s::SAVE, "Сохранить", ""));
-    out.push_str(&icon_btn("doc-menu", s::MORE_VERT, "Ещё", ""));
+    ));
+    out.push_str(&icon_btn("save", s::SAVE, tr!("Сохранить", "Save"), ""));
+    out.push_str(&icon_btn("doc-menu", s::MORE_VERT, tr!("Ещё", "More"), ""));
     out.push_str("</header><div class=\"toolbar\" id=\"toolbar\">");
     let placeholder = match tab {
-        Tab::Tree => "Поиск по имени или классу",
-        Tab::Scripts => "Поиск скрипта",
+        Tab::Tree => tr!("Поиск по имени или классу", "Search by name or class"),
+        Tab::Scripts => tr!("Поиск скрипта", "Find a script"),
     };
     let _ = write!(
         out,
@@ -580,11 +622,9 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
             out.push_str(
                 "<div class=\"tree\" id=\"tree\"><div class=\"spacer\" id=\"spacer\"></div></div>",
             );
-            let _ = write!(
-                out,
-                "<button class=\"fab doc-fab st\" data-act=\"doc-insert\" aria-label=\"Вставить объект\" title=\"Вставить объект\">{}</button>",
+            let _ = write!(out, "{}", trf!("<button class=\"fab doc-fab st\" data-act=\"doc-insert\" aria-label=\"Вставить объект\" title=\"Вставить объект\">{}</button>", "<button class=\"fab doc-fab st\" data-act=\"doc-insert\" aria-label=\"Insert object\" title=\"Insert object\">{}</button>",
                 icon(s::ADD)
-            );
+            ));
         }
         Tab::Scripts => out.push_str("<div class=\"scroll\" id=\"slist\"></div>"),
     }
@@ -592,31 +632,27 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
         Tab::Tree => (" active", ""),
         Tab::Scripts => ("", " active"),
     };
-    let _ = write!(
-        out,
-        "<nav class=\"nav-bar\"><button class=\"nav-item{tree_active}\" data-act=\"tab-tree\"><span class=\"ind\">{}</span>Проводник</button>",
+    let _ = write!(out, "{}", trf!("<nav class=\"nav-bar\"><button class=\"nav-item{tree_active}\" data-act=\"tab-tree\"><span class=\"ind\">{}</span>Проводник</button>", "<nav class=\"nav-bar\"><button class=\"nav-item{tree_active}\" data-act=\"tab-tree\"><span class=\"ind\">{}</span>Explorer</button>",
         icon(if tab == Tab::Tree {
             s::ACCOUNT_TREE_FILL
         } else {
             s::ACCOUNT_TREE
         })
-    );
+    ));
     let edited = document.edited_count();
     let badge = if edited > 0 {
         format!("<span class=\"badge\">{edited}</span>")
     } else {
         String::new()
     };
-    let _ = write!(
-        out,
-        "<button class=\"nav-item{scripts_active}\" data-act=\"tab-scripts\"><span class=\"ind\" id=\"scripts-ind\">{}{badge}</span>Скрипты · {}</button></nav></section>",
+    let _ = write!(out, "{}", trf!("<button class=\"nav-item{scripts_active}\" data-act=\"tab-scripts\"><span class=\"ind\" id=\"scripts-ind\">{}{badge}</span>Скрипты · {}</button></nav></section>", "<button class=\"nav-item{scripts_active}\" data-act=\"tab-scripts\"><span class=\"ind\" id=\"scripts-ind\">{}{badge}</span>Scripts · {}</button></nav></section>",
         icon(if tab == Tab::Scripts {
             s::CODE_BLOCKS_FILL
         } else {
             s::CODE_BLOCKS
         }),
         group_digits(script_count)
-    );
+    ));
     out
 }
 
@@ -624,24 +660,33 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
 pub fn tree_chips(explorer: &Explorer) -> String {
     let mut out = String::new();
     let scripts = if explorer.scripts_only() {
-        format!(
+        trf!(
             "<button class=\"chip selected st\" data-act=\"scripts-only\">{}Скрипты</button>",
+            "<button class=\"chip selected st\" data-act=\"scripts-only\">{}Scripts</button>",
             icon(s::CHECK)
         )
     } else {
-        "<button class=\"chip st\" data-act=\"scripts-only\">Скрипты</button>".to_string()
+        tr!(
+            "<button class=\"chip st\" data-act=\"scripts-only\">Скрипты</button>",
+            "<button class=\"chip st\" data-act=\"scripts-only\">Scripts</button>"
+        )
+        .to_string()
     };
     out.push_str(&scripts);
     if !explorer.is_filtered() {
         let _ = write!(
             out,
-            "<button class=\"chip st\" data-act=\"collapse-all\">{}Свернуть всё</button>",
-            icon(s::UNFOLD_LESS)
+            "{}",
+            trf!(
+                "<button class=\"chip st\" data-act=\"collapse-all\">{}Свернуть всё</button>",
+                "<button class=\"chip st\" data-act=\"collapse-all\">{}Collapse all</button>",
+                icon(s::UNFOLD_LESS)
+            )
         );
     }
     let stat = if explorer.is_filtered() {
         match explorer.match_count() {
-            0 => "Ничего не найдено".to_string(),
+            0 => tr!("Ничего не найдено", "Nothing found").to_string(),
             n => format!(
                 "{} · {}",
                 plural(n, "совпадение", "совпадения", "совпадений"),
@@ -733,12 +778,10 @@ pub fn tree_rows(
             u32::from(row.depth) * 20
         );
         if row.has_children && !explorer.is_filtered() {
-            let _ = write!(
-                out,
-                "<button class=\"tw st{}\" data-act=\"twisty\" data-ref=\"{referent}\" aria-label=\"Развернуть\">{}</button>",
+            let _ = write!(out, "{}", trf!("<button class=\"tw st{}\" data-act=\"twisty\" data-ref=\"{referent}\" aria-label=\"Развернуть\">{}</button>", "<button class=\"tw st{}\" data-act=\"twisty\" data-ref=\"{referent}\" aria-label=\"Expand\">{}</button>",
                 if row.expanded { " open" } else { "" },
                 icon_sm(s::CHEVRON_RIGHT)
-            );
+            ));
         } else if row.has_children {
             let _ = write!(
                 out,
@@ -767,11 +810,9 @@ pub fn tree_rows(
         }
         out.push_str("</span>");
         out.push_str(script_tag(script_kind(dom, row.referent)));
-        let _ = write!(
-            out,
-            "<button class=\"info st\" data-act=\"info\" data-ref=\"{referent}\" aria-label=\"Свойства\">{}</button></div>",
+        let _ = write!(out, "{}", trf!("<button class=\"info st\" data-act=\"info\" data-ref=\"{referent}\" aria-label=\"Свойства\">{}</button></div>", "<button class=\"info st\" data-act=\"info\" data-ref=\"{referent}\" aria-label=\"Properties\">{}</button></div>",
             icon_sm(s::INFO)
-        );
+        ));
     }
     out
 }
@@ -779,17 +820,27 @@ pub fn tree_rows(
 /// Chips of the Scripts tab.
 pub fn script_chips(edited_only: bool, shown: usize, total: usize) -> String {
     let edited = if edited_only {
-        format!(
+        trf!(
             "<button class=\"chip selected st\" data-act=\"edited-only\">{}Изменённые</button>",
+            "<button class=\"chip selected st\" data-act=\"edited-only\">{}Edited</button>",
             icon(s::CHECK)
         )
     } else {
-        "<button class=\"chip st\" data-act=\"edited-only\">Изменённые</button>".to_string()
+        tr!(
+            "<button class=\"chip st\" data-act=\"edited-only\">Изменённые</button>",
+            "<button class=\"chip st\" data-act=\"edited-only\">Edited</button>"
+        )
+        .to_string()
     };
     let stat = if shown == total {
         plural(total, "скрипт", "скрипта", "скриптов")
     } else {
-        format!("{} из {}", group_digits(shown), group_digits(total))
+        trf!(
+            "{} из {}",
+            "{} of {}",
+            group_digits(shown),
+            group_digits(total)
+        )
     };
     format!("{edited}<span class=\"stat\">{stat}</span>")
 }
@@ -800,11 +851,17 @@ pub fn script_list(document: &Document, scripts: &[Ref], query: &str) -> String 
     if scripts.is_empty() {
         let (title, text) = if query.is_empty() {
             (
-                "Скриптов нет",
-                "В этом файле нет Script, LocalScript или ModuleScript.",
+                tr!("Скриптов нет", "No scripts"),
+                tr!(
+                    "В этом файле нет Script, LocalScript или ModuleScript.",
+                    "This file has no Script, LocalScript or ModuleScript."
+                ),
             )
         } else {
-            ("Ничего не найдено", "Попробуйте другое имя.")
+            (
+                tr!("Ничего не найдено", "Nothing found"),
+                tr!("Попробуйте другое имя.", "Try another name."),
+            )
         };
         return format!(
             "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">{title}</div><div>{text}</div></div>",
@@ -824,7 +881,10 @@ pub fn script_list(document: &Document, scripts: &[Ref], query: &str) -> String 
             .map(|text| crate::textops::line_count(&text))
             .unwrap_or(0);
         let edited = if document.is_edited(*referent) {
-            "<span class=\"tag edited\">изменён</span>"
+            tr!(
+                "<span class=\"tag edited\">изменён</span>",
+                "<span class=\"tag edited\">edited</span>"
+            )
         } else {
             ""
         };
@@ -882,7 +942,7 @@ pub fn sheet(document: &Document, referent: Ref, clipboard: Option<&str>) -> Str
         icon(glyph),
         esc(instance.name()),
         esc(instance.class()),
-        icon_btn("close-sheet", s::CLOSE, "Закрыть", "")
+        icon_btn("close-sheet", s::CLOSE, tr!("Закрыть", "Close"), "")
     );
     out.push_str("<div class=\"body\"><div class=\"path\">");
     let path = path_names(dom, referent);
@@ -897,25 +957,19 @@ pub fn sheet(document: &Document, referent: Ref, clipboard: Option<&str>) -> Str
     let children = instance.children().len();
     out.push_str("<div class=\"actions\">");
     if is_script {
-        let _ = write!(
-            out,
-            "<button class=\"btn filled has-icon st\" data-act=\"open-script\" data-ref=\"{}\">{}Открыть скрипт</button>",
+        let _ = write!(out, "{}", trf!("<button class=\"btn filled has-icon st\" data-act=\"open-script\" data-ref=\"{}\">{}Открыть скрипт</button>", "<button class=\"btn filled has-icon st\" data-act=\"open-script\" data-ref=\"{}\">{}Open script</button>",
             referent.value(),
             icon(s::CODE)
-        );
+        ));
     }
-    let _ = write!(
-        out,
-        "<button class=\"btn tonal has-icon st\" data-act=\"reveal\" data-ref=\"{}\">{}Показать в дереве</button>",
+    let _ = write!(out, "{}", trf!("<button class=\"btn tonal has-icon st\" data-act=\"reveal\" data-ref=\"{}\">{}Показать в дереве</button>", "<button class=\"btn tonal has-icon st\" data-act=\"reveal\" data-ref=\"{}\">{}Show in tree</button>",
         referent.value(),
         icon(s::ACCOUNT_TREE)
-    );
-    let _ = write!(
-        out,
-        "<button class=\"btn text has-icon st\" data-act=\"copy-path\" data-ref=\"{}\">{}Путь</button>",
+    ));
+    let _ = write!(out, "{}", trf!("<button class=\"btn text has-icon st\" data-act=\"copy-path\" data-ref=\"{}\">{}Путь</button>", "<button class=\"btn text has-icon st\" data-act=\"copy-path\" data-ref=\"{}\">{}Path</button>",
         referent.value(),
         icon(s::CONTENT_COPY)
-    );
+    ));
     out.push_str("</div>");
     if children > 0 {
         let _ = write!(
@@ -1037,7 +1091,7 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
     out.push_str(&icon_btn(
         "close-editor",
         s::ARROW_BACK,
-        "Назад",
+        tr!("Назад", "Back"),
         " on-surface",
     ));
     let _ = write!(
@@ -1055,22 +1109,40 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
             )
         }
     );
-    out.push_str(&icon_btn("undo", s::UNDO, "Отменить", "\" id=\"b-undo"));
-    out.push_str(&icon_btn("redo", s::REDO, "Повторить", "\" id=\"b-redo"));
-    out.push_str(&icon_btn("find", s::SEARCH, "Найти", "\" id=\"b-find"));
-    out.push_str(&icon_btn("editor-menu", s::MORE_VERT, "Ещё", ""));
+    out.push_str(&icon_btn(
+        "undo",
+        s::UNDO,
+        tr!("Отменить", "Undo"),
+        "\" id=\"b-undo",
+    ));
+    out.push_str(&icon_btn(
+        "redo",
+        s::REDO,
+        tr!("Повторить", "Redo"),
+        "\" id=\"b-redo",
+    ));
+    out.push_str(&icon_btn(
+        "find",
+        s::SEARCH,
+        tr!("Найти", "Find"),
+        "\" id=\"b-find",
+    ));
+    out.push_str(&icon_btn(
+        "editor-menu",
+        s::MORE_VERT,
+        tr!("Ещё", "More"),
+        "",
+    ));
     out.push_str("</header>");
-    let _ = write!(
-        out,
-        "<div class=\"find\" id=\"find\" hidden><div class=\"fr\"><input id=\"fq\" placeholder=\"Найти\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" enterkeyhint=\"next\"><span class=\"cnt\" id=\"fcnt\"></span>{}{}{}{}</div>",
-        icon_btn("find-case", s::MATCH_CASE, "Учитывать регистр", "\" id=\"b-case"),
-        icon_btn("find-prev", s::ARROW_UP, "Предыдущее", ""),
-        icon_btn("find-next", s::ARROW_DOWN, "Следующее", ""),
-        icon_btn("find-close", s::CLOSE, "Закрыть", "")
-    );
-    out.push_str("<div class=\"fr\"><input id=\"fr\" placeholder=\"Заменить на\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn text st\" data-act=\"replace-one\">Заменить</button><button class=\"btn text st\" data-act=\"replace-all\">Все</button></div></div>");
-    out.push_str("<div class=\"editor\"><div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"Код скрипта\"></textarea></div></div></div>");
-    out.push_str("<div class=\"suggest\" id=\"suggest\" role=\"listbox\" aria-label=\"Подсказки\" hidden></div>");
+    let _ = write!(out, "{}", trf!("<div class=\"find\" id=\"find\" hidden><div class=\"fr\"><input id=\"fq\" placeholder=\"Найти\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" enterkeyhint=\"next\"><span class=\"cnt\" id=\"fcnt\"></span>{}{}{}{}</div>", "<div class=\"find\" id=\"find\" hidden><div class=\"fr\"><input id=\"fq\" placeholder=\"Find\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" enterkeyhint=\"next\"><span class=\"cnt\" id=\"fcnt\"></span>{}{}{}{}</div>",
+        icon_btn("find-case", s::MATCH_CASE, tr!("Учитывать регистр", "Match case"), "\" id=\"b-case"),
+        icon_btn("find-prev", s::ARROW_UP, tr!("Предыдущее", "Previous"), ""),
+        icon_btn("find-next", s::ARROW_DOWN, tr!("Следующее", "Next"), ""),
+        icon_btn("find-close", s::CLOSE, tr!("Закрыть", "Close"), "")
+    ));
+    out.push_str(tr!("<div class=\"fr\"><input id=\"fr\" placeholder=\"Заменить на\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn text st\" data-act=\"replace-one\">Заменить</button><button class=\"btn text st\" data-act=\"replace-all\">Все</button></div></div>", "<div class=\"fr\"><input id=\"fr\" placeholder=\"Replace with\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn text st\" data-act=\"replace-one\">Replace</button><button class=\"btn text st\" data-act=\"replace-all\">All</button></div></div>"));
+    out.push_str(tr!("<div class=\"editor\"><div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"Код скрипта\"></textarea></div></div></div>", "<div class=\"editor\"><div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"Script code\"></textarea></div></div></div>"));
+    out.push_str(tr!("<div class=\"suggest\" id=\"suggest\" role=\"listbox\" aria-label=\"Подсказки\" hidden></div>", "<div class=\"suggest\" id=\"suggest\" role=\"listbox\" aria-label=\"Suggestions\" hidden></div>"));
     out.push_str("<div class=\"keys\" id=\"keys\">");
     let keys: [(&str, String, &str); 3] = [
         ("tab", icon(s::KEYBOARD_TAB), " accent wide"),

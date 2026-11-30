@@ -1,6 +1,6 @@
 name: android-explorer
 
-# Builds RBX Explorer for Android: the wasm build of `crates/rbx_explorer`
+# Builds RobloxExplorer for Android: the wasm build of `crates/rbx_explorer`
 # (hierarchy, properties and a script editor for .rbxl/.rbxm/.rbxlx/.rbxmx,
 # no 3D) wrapped in the Kotlin app under `packaging/android-explorer`. Like
 # `android.yml`, this workflow is the build: a green run leaves installable
@@ -197,10 +197,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          apk="$RUNNER_TEMP/RBX-Explorer.apk"
+          apk="$RUNNER_TEMP/RobloxExplorer.apk"
           cp packaging/android-explorer/app/build/outputs/apk/release/rbx-explorer-ci-release.apk "$apk"
+          # The old file name too, so links shared before the rename work.
+          cp "$apk" "$RUNNER_TEMP/RBX-Explorer.apk"
           gh release delete explorer-latest --cleanup-tag --yes || true
-          gh release create explorer-latest "$apk" \
+          gh release create explorer-latest "$apk" "$RUNNER_TEMP/RBX-Explorer.apk" \
             --prerelease --target "$TARGET" \
-            --title "RBX Explorer — последняя сборка" \
-            --notes "Версия 0.2.$VERSION_CODE из ${TARGET:0:7}. Откройте эту страницу на телефоне, нажмите RBX-Explorer.apk и установите (Android попросит разрешить установку из браузера). Новая сборка ставится поверх старой как обновление, файлы и вход сохраняются. Только если стоит версия 0.1 (сборки до 30.11.2026), её нужно один раз удалить: те были подписаны другим ключом."
+            --title "RobloxExplorer для Android — последняя сборка" \
+            --notes "Версия 0.3.$VERSION_CODE из ${TARGET:0:7}. Откройте эту страницу на телефоне, нажмите RobloxExplorer.apk и установите (Android попросит разрешить установку из браузера). Новая сборка ставится поверх старой как обновление: файлы, вход и настройки сохраняются. Версия для Windows 11 — в релизе explorer-windows-latest. / Version 0.3.$VERSION_CODE from ${TARGET:0:7}. Open this page on your phone, tap RobloxExplorer.apk and install; it updates the installed app in place. The Windows 11 build is in the explorer-windows-latest release."

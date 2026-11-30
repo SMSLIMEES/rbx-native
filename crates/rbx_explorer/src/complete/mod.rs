@@ -956,7 +956,7 @@ impl Context<'_> {
                             insert: member.name.clone(),
                             back: 0,
                             kind: Kind::Event,
-                            detail: "событие".into(),
+                            detail: tr!("событие", "event").into(),
                         }),
                         (MemberKind::Callback, '.') => out.push(Suggestion {
                             label: member.name.clone(),
@@ -970,7 +970,7 @@ impl Context<'_> {
                 }
                 if class == "DataModel" && sep == '.' {
                     for service in self.api.services() {
-                        out.push(named(service, Kind::Class, "служба"));
+                        out.push(named(service, Kind::Class, tr!("служба", "service")));
                     }
                 }
             }
@@ -1077,13 +1077,13 @@ impl Context<'_> {
                 .api
                 .services()
                 .iter()
-                .map(|name| (name.as_str(), Kind::Class, "служба"))
+                .map(|name| (name.as_str(), Kind::Class, tr!("служба", "service")))
                 .collect(),
             "new" if receiver.ends_with("Instance.") => self
                 .api
                 .creatable()
                 .iter()
-                .map(|name| (name.as_str(), Kind::Class, "класс"))
+                .map(|name| (name.as_str(), Kind::Class, tr!("класс", "class")))
                 .collect(),
             "IsA"
             | "FindFirstChildOfClass"
@@ -1111,7 +1111,7 @@ impl Context<'_> {
                 self.api
                     .class_names()
                     .iter()
-                    .map(|name| (name.as_str(), Kind::Class, "класс"))
+                    .map(|name| (name.as_str(), Kind::Class, tr!("класс", "class")))
                     .collect()
             }
             _ => return None,
@@ -1157,13 +1157,13 @@ impl Context<'_> {
             out.push(named(name, Kind::Variable, ""));
         }
         for (name, _) in api::LIBRARIES {
-            out.push(named(name, Kind::Library, "библиотека"));
+            out.push(named(name, Kind::Library, tr!("библиотека", "library")));
         }
         for data in api::DATA_TYPES
             .iter()
             .filter(|data| !data.statics.is_empty())
         {
-            out.push(named(data.name, Kind::Library, "тип"));
+            out.push(named(data.name, Kind::Library, tr!("тип", "type")));
         }
         let taken: BTreeSet<String> = out.iter().map(|item| item.label.clone()).collect();
         for word in self.words(start, end) {

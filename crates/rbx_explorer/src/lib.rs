@@ -1,4 +1,4 @@
-//! RBX Explorer: a phone app to browse Roblox places and models (`.rbxl`,
+//! RobloxExplorer: a phone app to browse Roblox places and models (`.rbxl`,
 //! `.rbxm`, `.rbxlx`, `.rbxmx`) in Studio's Explorer hierarchy, inspect
 //! properties, and read and edit their scripts, in Material 3.
 //!
@@ -8,6 +8,8 @@
 //! tree, [`highlight`] colours Luau, [`ui`] writes the screens' HTML. The
 //! wasm side (`web`, only on wasm32) wires it to a WebView page.
 
+#[macro_use]
+pub mod i18n;
 pub mod cloud;
 pub mod complete;
 pub mod document;
@@ -18,6 +20,7 @@ pub mod highlight;
 pub mod history;
 pub mod icons;
 pub mod props;
+pub mod settings;
 pub mod textops;
 pub mod ui;
 

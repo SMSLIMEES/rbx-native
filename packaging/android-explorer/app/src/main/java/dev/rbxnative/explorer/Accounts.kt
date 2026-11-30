@@ -29,7 +29,7 @@ class Accounts(context: Context) {
 
         /** "Builder (@builderman)" for the account menu. */
         fun label(): String {
-            val user = summary.optJSONObject("user") ?: return if (isCookie) "Аккаунт Roblox" else "API-ключ"
+            val user = summary.optJSONObject("user") ?: return if (isCookie) L.t("Аккаунт Roblox", "Roblox account") else L.t("API-ключ", "API key")
             val name = user.optString("name")
             val display = user.optString("displayName")
             return when {
