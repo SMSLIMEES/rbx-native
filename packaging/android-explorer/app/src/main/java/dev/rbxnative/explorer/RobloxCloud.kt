@@ -17,12 +17,19 @@ class CloudError(message: String) : Exception(message)
  * Roblox's web APIs, as far as the app needs them. Blocking: call off the
  * main thread.
  *
- * Authenticated calls use an Open Cloud API key (`x-api-key`); the only
- * way Roblox lets a third-party app publish a place is the Place
- * Publishing API, and it takes API keys only. The names of games and
- * places come from Roblox's public endpoints, which need no key at all.
+ * Two ways to sign in. An Open Cloud API key (`x-api-key`): Roblox's
+ * official route for third-party apps, the only one that can save a place
+ * without publishing it, but a key sees only the games it was granted. Or
+ * a signed-in session ([cookie]: the `.ROBLOSECURITY` cookie, as Studio
+ * and Rojo use it): sees everything the user does — their games, private
+ * and archived ones, games shared with them and their groups' games — and
+ * uploads through the same endpoint as Studio's "publish". The names of
+ * games and places come from Roblox's public endpoints where they can.
  */
-class RobloxCloud(private val apiKey: String) {
+class RobloxCloud(private val secret: String, private val cookie: Boolean = false) {
+
+    /** The CSRF token Roblox's cookie endpoints hand out on a first 403. */
+    private var csrf = ""
 
     /** What the key may do, from `POST /api-keys/v1/introspect`. */
     data class KeyInfo(
@@ -39,10 +46,111 @@ class RobloxCloud(private val apiKey: String) {
     data class Universe(val id: String, val name: String, val places: List<Place>)
     data class User(val id: String, val name: String, val displayName: String)
 
+    /** A game found by a search: [creator] is who made it. */
+    data class Found(val id: String, val name: String, val root: String, val creator: String)
+    data class GroupInfo(val id: String, val name: String)
+
+    // ---- signed in with a cookie ---------------------------------------------
+
+    /** Who the session belongs to; fails when it has ended. */
+    fun authenticated(): User {
+        val response = request("GET", "https://users.roblox.com/v1/users/authenticated")
+        if (response.code != 200) {
+            throw CloudError(
+                when (response.code) {
+                    401, 403 -> "Roblox не принял вход: сеанс закончился или cookie скопирован не целиком. Войдите снова."
+                    else -> failure(response)
+                },
+            )
+        }
+        val json = response.json()
+        val id = json.opt("id")?.toString().orEmpty()
+        if (id.isEmpty() || id == "null") throw CloudError("Roblox не сообщил, чей это аккаунт.")
+        return User(id, json.optString("name"), json.optString("displayName"))
+    }
+
+    /**
+     * Games by creator, newest first, as Creator Hub lists them:
+     * [creatorType] `User` (the user's own), `Team` (shared with the user:
+     * their collaborations) or `Group`. [archived]: only archived games
+     * (true), only live ones (false).
+     */
+    fun search(creatorType: String, targetId: String, archived: Boolean): List<Found> {
+        val out = ArrayList<Found>()
+        var cursor = ""
+        var pages = 0
+        while (pages++ < 10) {
+            val url = "https://apis.roblox.com/universes/v1/search?CreatorType=$creatorType&CreatorTargetId=$targetId" +
+                "&IsArchived=$archived&Surface=CreatorHubCreations&PageSize=50&SortParam=LastUpdated&SortOrder=Desc" +
+                if (cursor.isEmpty()) "" else "&Cursor=" + URLEncoder.encode(cursor, "UTF-8")
+            val response = request("GET", url)
+            if (response.code != 200) {
+                if (pages == 1) throw CloudError("Не удалось получить список игр (${response.code})${detail(response)}.")
+                break
+            }
+            val json = response.json()
+            val data = json.optJSONArray("data") ?: JSONArray()
+            for (i in 0 until data.length()) {
+                val game = data.optJSONObject(i) ?: continue
+                val id = game.opt("id")?.toString() ?: continue
+                val creator = game.optJSONObject("creator")?.optString("name").orEmpty()
+                    .ifEmpty { game.optString("creatorName") }
+                out += Found(id, game.optString("name"), game.opt("rootPlaceId")?.toString().orEmpty(), creator)
+            }
+            cursor = json.optString("nextPageCursor").takeIf { it.isNotEmpty() && it != "null" } ?: break
+        }
+        return out
+    }
+
+    /**
+     * The same from the older develop API, in case the search above is
+     * refused: `user` or `groups/{id}` universes. Archived games are
+     * filtered by their flag.
+     */
+    fun legacyUniverses(owner: String, archived: Boolean): List<Found> {
+        val out = ArrayList<Found>()
+        var cursor = ""
+        var pages = 0
+        while (pages++ < 10) {
+            val url = "https://develop.roblox.com/v1/$owner/universes?limit=50&sortOrder=Desc" +
+                if (cursor.isEmpty()) "" else "&cursor=" + URLEncoder.encode(cursor, "UTF-8")
+            val response = request("GET", url)
+            if (response.code != 200) {
+                if (pages == 1) throw CloudError("Не удалось получить список игр (${response.code})${detail(response)}.")
+                break
+            }
+            val json = response.json()
+            val data = json.optJSONArray("data") ?: JSONArray()
+            for (i in 0 until data.length()) {
+                val game = data.optJSONObject(i) ?: continue
+                if (game.optBoolean("isArchived", false) != archived) continue
+                val id = game.opt("id")?.toString() ?: continue
+                out += Found(id, game.optString("name"), game.opt("rootPlaceId")?.toString().orEmpty(), "")
+            }
+            cursor = json.optString("nextPageCursor").takeIf { it.isNotEmpty() && it != "null" } ?: break
+        }
+        return out
+    }
+
+    /** Groups where the user may edit games. */
+    fun manageableGroups(): List<GroupInfo> {
+        val response = request("GET", "https://develop.roblox.com/v1/user/groups/canmanage")
+        if (response.code != 200) return emptyList()
+        val data = response.json().optJSONArray("data") ?: return emptyList()
+        return (0 until data.length()).mapNotNull { i ->
+            val group = data.optJSONObject(i) ?: return@mapNotNull null
+            val id = group.opt("id")?.toString() ?: return@mapNotNull null
+            GroupInfo(id, group.optString("name"))
+        }
+    }
+
+    /** The places of a found game, start place first. */
+    fun placesOf(found: Found): List<Place> = places(found.id, found.root)
+
     fun introspect(): KeyInfo {
         val response = request(
             "POST", "https://apis.roblox.com/api-keys/v1/introspect",
-            body = JSONObject().put("apiKey", apiKey).toString().toByteArray(),
+            body = JSONObject().put("apiKey", secret).toString().toByteArray(),
             contentType = "application/json", auth = false,
         )
         if (response.code != 200) {
@@ -141,7 +249,7 @@ class RobloxCloud(private val apiKey: String) {
         while (pages++ < 10) {
             val url = "https://develop.roblox.com/v1/universes/$universe/places?limit=100&sortOrder=Asc" +
                 if (cursor.isEmpty()) "" else "&cursor=" + URLEncoder.encode(cursor, "UTF-8")
-            val response = runCatching { request("GET", url, auth = false) }.getOrNull()
+            val response = runCatching { request("GET", url, auth = cookie) }.getOrNull()
             if (response == null || response.code != 200) break
             val json = response.json()
             val data = json.optJSONArray("data") ?: JSONArray()
@@ -172,12 +280,20 @@ class RobloxCloud(private val apiKey: String) {
      * be gzipped.
      */
     fun download(placeId: String): ByteArray {
-        val response = request("GET", "https://apis.roblox.com/asset-delivery-api/v1/assetId/$placeId")
+        val response = if (cookie) {
+            request("GET", "https://assetdelivery.roblox.com/v2/assetId/$placeId")
+        } else {
+            request("GET", "https://apis.roblox.com/asset-delivery-api/v1/assetId/$placeId")
+        }
         if (response.code != 200) {
             throw CloudError(
                 when (response.code) {
-                    401 -> "Roblox не принял ключ${detail(response)}."
-                    403 -> "Ключу не разрешено скачивать этот плейс${detail(response)}. Добавьте ключу разрешение legacy-asset → Manage."
+                    401 -> if (cookie) "Сеанс Roblox закончился — войдите снова." else "Roblox не принял ключ${detail(response)}."
+                    403 -> if (cookie) {
+                        "Roblox не дал скачать этот плейс${detail(response)}. Скачивать можно только плейсы, которые вам разрешено редактировать."
+                    } else {
+                        "Ключу не разрешено скачивать этот плейс${detail(response)}. Добавьте ключу разрешение legacy-asset → Manage."
+                    }
                     404 -> "Плейс не найден${detail(response)}."
                     429 -> "Слишком много запросов к Roblox. Подождите минуту."
                     else -> failure(response)
@@ -208,6 +324,7 @@ class RobloxCloud(private val apiKey: String) {
      * version number.
      */
     fun upload(universe: String, place: String, bytes: ByteArray, xml: Boolean, publish: Boolean): Long {
+        if (cookie) return uploadAsSession(place, bytes, xml)
         if (bytes.size > MAX_UPLOAD) {
             throw CloudError("Файл больше 10 МБ (${bytes.size / 1_048_576} МБ), а Roblox принимает места только до 10 МБ.")
         }
@@ -232,9 +349,39 @@ class RobloxCloud(private val apiKey: String) {
         return response.json().optLong("versionNumber", 0)
     }
 
+    /**
+     * Studio's own "publish to Roblox" for a signed-in session: the place
+     * gets the file as its new published version. There is no "saved
+     * only" here — that needs an API key.
+     */
+    private fun uploadAsSession(place: String, bytes: ByteArray, xml: Boolean): Long {
+        if (bytes.size > MAX_SESSION_UPLOAD) {
+            throw CloudError("Файл слишком большой для Roblox (${bytes.size / 1_048_576} МБ).")
+        }
+        val response = request(
+            "POST", "https://data.roblox.com/Data/Upload.ashx?assetid=$place",
+            body = bytes, contentType = if (xml) "application/xml" else "application/octet-stream",
+            userAgent = "Roblox/WinInet",
+        )
+        if (response.code != 200) {
+            throw CloudError(
+                when (response.code) {
+                    401 -> "Сеанс Roblox закончился — войдите снова."
+                    403 -> "Roblox не разрешил сохранить в этот плейс${detail(response)}. Нужны права на редактирование игры."
+                    404 -> "Плейс не найден${detail(response)}."
+                    409 -> "Roblox отказал${detail(response)}. Возможно, в плейсе идёт Team Create."
+                    429 -> "Слишком много сохранений подряд. Подождите минуту и повторите."
+                    else -> failure(response)
+                },
+            )
+        }
+        // The body is the new version's asset version id, not its number.
+        return 0
+    }
+
     // ---- HTTP ---------------------------------------------------------------
 
-    private class Response(val code: Int, val body: ByteArray) {
+    private class Response(val code: Int, val body: ByteArray, val csrf: String = "") {
         fun text(): String = String(body, Charsets.UTF_8)
         fun json(): JSONObject = runCatching { JSONObject(text()) }.getOrDefault(JSONObject())
     }
@@ -245,6 +392,24 @@ class RobloxCloud(private val apiKey: String) {
         body: ByteArray? = null,
         contentType: String? = null,
         auth: Boolean = true,
+        userAgent: String = "RBX-Explorer/1.0 (Android)",
+    ): Response {
+        val response = send(method, url, body, contentType, auth, userAgent)
+        if (cookie && auth && response.code == 403 && response.csrf.isNotEmpty() && response.csrf != csrf) {
+            // A cookie session must echo the token from its first refusal.
+            csrf = response.csrf
+            return send(method, url, body, contentType, auth, userAgent)
+        }
+        return response
+    }
+
+    private fun send(
+        method: String,
+        url: String,
+        body: ByteArray?,
+        contentType: String?,
+        auth: Boolean,
+        userAgent: String,
     ): Response {
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
@@ -253,8 +418,17 @@ class RobloxCloud(private val apiKey: String) {
             connection.readTimeout = 120_000
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("Accept", "application/json, */*")
-            connection.setRequestProperty("User-Agent", "RBX-Explorer/1.0 (Android)")
-            if (auth) connection.setRequestProperty("x-api-key", apiKey)
+            connection.setRequestProperty("User-Agent", userAgent)
+            if (auth && cookie) {
+                // Only to Roblox itself: a CDN link from `download` gets no cookie.
+                val host = connection.url.host
+                if (host == "roblox.com" || host.endsWith(".roblox.com")) {
+                    connection.setRequestProperty("Cookie", ".ROBLOSECURITY=$secret")
+                    if (csrf.isNotEmpty()) connection.setRequestProperty("X-CSRF-Token", csrf)
+                }
+            } else if (auth) {
+                connection.setRequestProperty("x-api-key", secret)
+            }
             if (body != null) {
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", contentType ?: "application/octet-stream")
@@ -263,7 +437,7 @@ class RobloxCloud(private val apiKey: String) {
             }
             val code = connection.responseCode
             val stream: InputStream? = if (code in 200..299) connection.inputStream else connection.errorStream
-            return Response(code, stream?.use { it.readBytes() } ?: ByteArray(0))
+            return Response(code, stream?.use { it.readBytes() } ?: ByteArray(0), connection.getHeaderField("x-csrf-token").orEmpty())
         } catch (err: IOException) {
             throw CloudError("Нет связи с Roblox: ${err.message ?: err.javaClass.simpleName}")
         } finally {
@@ -290,5 +464,8 @@ class RobloxCloud(private val apiKey: String) {
     companion object {
         /** The Place Publishing API's limit. */
         const val MAX_UPLOAD = 10 * 1024 * 1024
+
+        /** Studio's publish takes larger places; Roblox's cap is 100 MB. */
+        const val MAX_SESSION_UPLOAD = 100 * 1024 * 1024
     }
 }

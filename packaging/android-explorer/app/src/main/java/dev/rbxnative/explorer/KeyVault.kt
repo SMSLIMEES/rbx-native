@@ -11,14 +11,19 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Keeps the Roblox API key on this phone only: AES-GCM with a key that
+ * Keeps a secret on this phone only (the account list, see [Accounts];
+ * once just the one API key): AES-GCM with a key that
  * lives in the Android Keystore (hardware-backed where the phone has it)
  * and never leaves it. The preferences hold only the ciphertext, so a
  * backup restored on another phone cannot be read — [load] then returns
  * null and the user connects again.
  */
-class KeyVault(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+class KeyVault(
+    context: Context,
+    prefsName: String = LEGACY_PREFS,
+    private val alias: String = LEGACY_ALIAS,
+) {
+    private val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
     fun save(secret: String) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -42,16 +47,16 @@ class KeyVault(context: Context) {
 
     fun clear() {
         prefs.edit().remove("iv").remove("key").apply()
-        runCatching { keyStore().deleteEntry(ALIAS) }
+        runCatching { keyStore().deleteEntry(alias) }
     }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(STORE).apply { load(null) }
 
     private fun key(): SecretKey {
-        (keyStore().getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        (keyStore().getKey(alias, null) as? SecretKey)?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE)
         generator.init(
-            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
@@ -61,9 +66,10 @@ class KeyVault(context: Context) {
     }
 
     companion object {
-        private const val PREFS = "roblox-key"
+        /** Where the single API key of version 0.1 was kept. */
+        const val LEGACY_PREFS = "roblox-key"
+        const val LEGACY_ALIAS = "roblox-api-key"
         private const val STORE = "AndroidKeyStore"
-        private const val ALIAS = "roblox-api-key"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
     }
 }

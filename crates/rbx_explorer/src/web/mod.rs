@@ -9,6 +9,7 @@
 //! `rbx_*` functions below.
 
 mod dom;
+mod editing;
 mod editor;
 
 use std::cell::RefCell;
@@ -19,8 +20,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, KeyboardEvent};
 
-use crate::cloud::{place_file_name, place_id_from, CloudState, CloudTarget};
-use crate::complete::{api::Api, complete, Completion};
+use crate::cloud::{place_file_name, place_id_from, CloudState, CloudTarget, CloudView, Section};
+use crate::complete::{api::Api, complete_in, Completion, World};
 use crate::document::{script_kind, Document, Format, Kind, ScriptKind};
 use crate::explorer::{all_scripts, path_names, Explorer};
 use crate::history::History;
@@ -65,6 +66,17 @@ extern "C" {
     fn cloud_open(universe: &str, place: &str, name: &str);
     #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudUpload)]
     fn cloud_upload(universe: &str, place: &str, bytes: &[u8], xml: bool, publish: bool);
+    /// Signs in on roblox.com, in the host's own browser window.
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudLogin)]
+    fn cloud_login();
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudConnectCookie)]
+    fn cloud_connect_cookie(cookie: &str);
+    /// Makes account `id` the active one.
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudSwitch)]
+    fn cloud_switch(id: &str);
+    /// Fetches the games of group `id` (cookie accounts).
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudGroup)]
+    fn cloud_group(id: &str);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,8 +134,13 @@ struct App {
     snack_timer: Option<i32>,
     /// The host's Roblox account summary, re-read on every change.
     cloud: CloudState,
-    /// Where the open document lives on Roblox, if it came from there.
+    /// Where an open document lives on Roblox, if it came from there.
     cloud_target: Option<CloudTarget>,
+    /// The account screen's section, open group, and whether an account
+    /// is being added.
+    cloud_view: CloudView,
+    /// How many accounts there were when adding one began.
+    accounts_before: usize,
     /// A place being downloaded: where it goes once it arrives.
     cloud_loading: Option<CloudTarget>,
     /// An upload in flight: format, size, whether it publishes, then what.
@@ -133,6 +150,16 @@ struct App {
     completion: Option<(Completion, usize, usize)>,
     /// Whether to suggest at all (the editor menu turns it off).
     complete_on: bool,
+    /// Objects copied or cut (kept across files).
+    clipboard: Option<crate::edit::Clipboard>,
+    /// The object whose sheet is open (or under the open dialog).
+    sheet_ref: Option<Ref>,
+    /// What the open value dialog edits.
+    edit_target: Option<editing::EditTarget>,
+    /// The kind picked in the new-attribute dialog.
+    attr_kind: usize,
+    /// Where the insert dialog puts the new object.
+    insert_parent: Option<Ref>,
 }
 
 thread_local! {
@@ -183,10 +210,17 @@ pub fn start() {
         snack_timer: None,
         cloud: CloudState::default(),
         cloud_target: None,
+        cloud_view: CloudView::default(),
+        accounts_before: 0,
         cloud_loading: None,
         pending_cloud: None,
         completion: None,
         complete_on: dom::storage_get("complete").as_deref() != Some("off"),
+        clipboard: None,
+        sheet_ref: None,
+        edit_target: None,
+        attr_kind: 0,
+        insert_parent: None,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     install_listeners();
@@ -221,10 +255,12 @@ pub fn rbx_open_cloud(name: String, bytes: Vec<u8>, universe: String, place: Str
     with_app(|app| {
         app.cloud_loading = None;
         if app.open(&name, &bytes, false) {
+            let publish_only = app.cloud.is_cookie();
             app.cloud_target = Some(CloudTarget {
                 universe,
                 place,
                 name,
+                publish_only,
             });
         }
     });
@@ -461,10 +497,38 @@ impl App {
             Screen::Cloud => {
                 self.cloud = CloudState::parse(&cloud_state());
                 // A re-render (busy, failed) keeps the key typed so far.
-                let typed = dom::input("cloud-key").map(|input| input.value());
-                self.set_screen(&ui::cloud_screen(&self.cloud));
-                if let (Some(typed), Some(input)) = (typed, dom::input("cloud-key")) {
-                    input.set_value(&typed);
+                let typed: Vec<(&str, Option<String>)> = ["cloud-key", "cloud-cookie"]
+                    .into_iter()
+                    .map(|id| (id, dom::input(id).map(|input| input.value())))
+                    .collect();
+                if self.cloud_view.adding && self.cloud.accounts.len() > self.accounts_before {
+                    // The new account signed in: show its places.
+                    self.cloud_view = CloudView::default();
+                }
+                if !self.cloud.connected {
+                    self.cloud_view.adding = false;
+                }
+                self.set_screen(&ui::cloud_screen(&self.cloud, &self.cloud_view));
+                // Four tabs overflow a phone: keep the selected one in view.
+                if let Some(chip) = dom::by_id("app")
+                    .and_then(|app| {
+                        app.query_selector(".cloud-tabs .chip.selected")
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|chip| chip.dyn_into::<web_sys::HtmlElement>().ok())
+                {
+                    if let Some(row) = chip.parent_element() {
+                        let right = chip.offset_left() + chip.offset_width() + 16;
+                        if right > row.client_width() {
+                            row.set_scroll_left(right - row.client_width());
+                        }
+                    }
+                }
+                for (id, value) in typed {
+                    if let (Some(value), Some(input)) = (value, dom::input(id)) {
+                        input.set_value(&value);
+                    }
                 }
             }
             Screen::Loading => {}
@@ -566,8 +630,13 @@ impl App {
     /// Saves in the file's own format, back where it came from when the
     /// host can, otherwise as a new file.
     fn save(&mut self, after: AfterSave) {
-        if self.cloud_target.is_some() {
-            self.upload(false, after);
+        if let Some(target) = self.cloud_target.as_ref() {
+            if target.publish_only && after == AfterSave::Nothing {
+                // Saving is publishing here: ask first.
+                self.act_by_name("cloud-publish");
+            } else {
+                self.upload(target.publish_only, after);
+            }
             return;
         }
         let Some(document) = self.document.as_ref() else {
@@ -655,6 +724,13 @@ impl App {
 
     /// Sends the document to its place as a new version: saved (only
     /// Studio sees it) or published (new servers run it).
+    /// Runs action `act` as if a button with no data had been tapped.
+    fn act_by_name(&mut self, act: &str) {
+        if let Some(app) = dom::by_id("app") {
+            self.act(act, &app);
+        }
+    }
+
     fn upload(&mut self, publish: bool, after: AfterSave) {
         let (Some(document), Some(target)) = (self.document.as_ref(), self.cloud_target.as_ref())
         else {
@@ -736,6 +812,7 @@ impl App {
             universe: universe.to_string(),
             place: place.to_string(),
             name: name.clone(),
+            publish_only: self.cloud.is_cookie(),
         });
         self.close_overlay();
         self.screen = Screen::Loading;
@@ -792,13 +869,21 @@ impl App {
             return;
         }
         let count = document.edited_count();
+        let what = match (count, document.structure_dirty()) {
+            (0, _) => "Объекты изменены".to_string(),
+            (count, false) => format!(
+                "Изменено: {}",
+                plural(count, "скрипт", "скрипта", "скриптов")
+            ),
+            (count, true) => format!(
+                "Изменены объекты и {}",
+                plural(count, "скрипт", "скрипта", "скриптов")
+            ),
+        };
         self.show_dialog(&ui::dialog(
             Some(s::SAVE),
             "Сохранить изменения?",
-            &format!(
-                "Изменено: {}. Если закрыть без сохранения, правки пропадут.",
-                plural(count, "скрипт", "скрипта", "скриптов")
-            ),
+            &format!("{what}. Если закрыть без сохранения, правки пропадут."),
             &[
                 ("dismiss", "Отмена", "text"),
                 ("discard-close", "Не сохранять", "text danger"),
@@ -975,14 +1060,12 @@ impl App {
     }
 
     fn open_sheet(&mut self, referent: Ref) {
-        let Some(document) = self.document.as_ref() else {
-            return;
-        };
-        dom::set_html("overlay", &ui::sheet(document, referent));
-        self.overlay = Overlay::Sheet;
+        self.show_sheet(referent, true);
     }
 
     fn close_overlay(&mut self) {
+        self.sheet_ref = None;
+        self.edit_target = None;
         if self.overlay != Overlay::None {
             dom::set_html("overlay", "");
             self.overlay = Overlay::None;
@@ -1003,10 +1086,18 @@ impl App {
     }
 
     fn snack(&mut self, message: &str) {
+        self.show_snack(message, None);
+    }
+
+    fn snack_action(&mut self, message: &str, act: &str, label: &str) {
+        self.show_snack(message, Some((act, label)));
+    }
+
+    fn show_snack(&mut self, message: &str, action: Option<(&str, &str)>) {
         if let Some(timer) = self.snack_timer.take() {
             dom::clear_timeout(timer);
         }
-        dom::set_html("snack", &ui::snackbar(message, None));
+        dom::set_html("snack", &ui::snackbar(message, action));
         let lift = if self.screen == Screen::Doc {
             "80px"
         } else {
@@ -1022,6 +1113,8 @@ impl App {
     fn refresh_dirty(&self) {
         if let Some(document) = self.document.as_ref() {
             dom::set_html("doc-titles", &ui::doc_titles(document));
+            dom::set_disabled("doc-undo", !document.can_undo());
+            dom::set_hidden("doc-redo", !document.can_redo());
         }
     }
 
@@ -1111,16 +1204,18 @@ impl App {
                 return None;
             }
             let caret = editor.caret()?;
-            let class = self
-                .document
-                .as_ref()
-                .and_then(|document| script_kind(document.dom(), editor.referent))
-                .map_or("Script", |kind| match kind {
+            let document = self.document.as_ref()?;
+            let class =
+                script_kind(document.dom(), editor.referent).map_or("Script", |kind| match kind {
                     ScriptKind::Server => "Script",
                     ScriptKind::Client => "LocalScript",
                     ScriptKind::Module => "ModuleScript",
                 });
-            let completion = complete(&editor.text, caret, class, Api::shared())?;
+            let world = World {
+                dom: document.dom(),
+                script: Some(editor.referent),
+            };
+            let completion = complete_in(&editor.text, caret, class, Api::shared(), Some(world))?;
             Some((completion, caret))
         })();
         match found {
@@ -1290,6 +1385,9 @@ impl App {
             .get_attribute("data-ref")
             .and_then(|value| value.parse::<u32>().ok())
             .map(Ref::new);
+        if self.edit_act(act, element, referent) {
+            return;
+        }
         match act {
             "pick" => pick(),
             "cloud" => {
@@ -1308,6 +1406,7 @@ impl App {
                 let key = dom::input("cloud-key")
                     .map(|input| input.value().trim().to_string())
                     .unwrap_or_default();
+                self.accounts_before = self.cloud.accounts.len();
                 if key.is_empty() {
                     self.snack("Сначала вставьте API-ключ");
                     if let Some(input) = dom::input("cloud-key") {
@@ -1325,21 +1424,117 @@ impl App {
                 cloud_refresh();
             }
             "cloud-menu" => self.show_menu(&[
-                Some(("cloud-add", s::ADD, "Добавить плейс по ID", "")),
+                Some(("cloud-add", s::ADD, "Открыть плейс по ID", "")),
+                Some(("cloud-new-account", s::PERSON_ADD, "Добавить аккаунт", "")),
                 Some(("cloud-dashboard", s::OPEN_IN_NEW, "Creator Dashboard", "")),
                 None,
-                Some(("cloud-disconnect", s::LOGOUT, "Отключить аккаунт", "")),
+                Some(("cloud-disconnect", s::LOGOUT, "Выйти из этого аккаунта", "")),
             ]),
+            "cloud-accounts" => {
+                let accounts = self.cloud.accounts.clone();
+                let acts: Vec<String> = accounts
+                    .iter()
+                    .map(|account| format!("cloud-switch:{}", account.id))
+                    .collect();
+                let mut items: Vec<Option<ui::MenuItem<'_>>> = accounts
+                    .iter()
+                    .zip(&acts)
+                    .map(|(account, act)| {
+                        Some((
+                            act.as_str(),
+                            if account.active {
+                                s::CHECK_CIRCLE
+                            } else {
+                                s::ACCOUNT_CIRCLE
+                            },
+                            account.label.as_str(),
+                            if account.kind == "cookie" {
+                                "вход"
+                            } else {
+                                "ключ"
+                            },
+                        ))
+                    })
+                    .collect();
+                items.push(None);
+                items.push(Some(("cloud-new-account", s::PERSON_ADD, "Добавить аккаунт", "")));
+                self.show_menu(&items);
+            }
+            act if act.starts_with("cloud-switch:") => {
+                self.close_overlay();
+                let id = &act["cloud-switch:".len()..];
+                let active = self.cloud.accounts.iter().any(|a| a.id == id && a.active);
+                if !active {
+                    self.cloud_view = CloudView::default();
+                    cloud_switch(id);
+                }
+            }
+            "cloud-new-account" => {
+                self.close_overlay();
+                self.accounts_before = self.cloud.accounts.len();
+                self.cloud_view.adding = true;
+                self.render();
+            }
+            "cloud-add-cancel" => {
+                self.cloud_view.adding = false;
+                self.render();
+            }
+            "cloud-login" => {
+                self.accounts_before = self.cloud.accounts.len();
+                cloud_login();
+            }
+            "cloud-connect-cookie" => {
+                let cookie = dom::input("cloud-cookie")
+                    .map(|input| input.value().trim().to_string())
+                    .unwrap_or_default();
+                if cookie.len() < 50 {
+                    self.snack("Вставьте значение cookie .ROBLOSECURITY целиком");
+                } else {
+                    if let Some(input) = dom::input("cloud-cookie") {
+                        let _ = input.blur();
+                    }
+                    self.accounts_before = self.cloud.accounts.len();
+                    cloud_connect_cookie(&cookie);
+                }
+            }
+            "cloud-section" => {
+                let key = element.get_attribute("data-key").unwrap_or_default();
+                self.cloud_view.section = Section::from_key(&key);
+                self.cloud_view.group = None;
+                self.render();
+            }
+            "cloud-group" => {
+                let id = element.get_attribute("data-key").unwrap_or_default();
+                let loaded = self
+                    .cloud
+                    .groups
+                    .iter()
+                    .any(|group| group.id == id && group.loaded);
+                self.cloud_view.group = Some(id.clone());
+                self.render();
+                if !loaded {
+                    cloud_group(&id);
+                }
+            }
+            "cloud-group-back" => {
+                self.cloud_view.group = None;
+                self.render();
+            }
             "cloud-add" => self.add_place_dialog(),
             "cloud-add-ok" => self.add_place(),
             "cloud-disconnect" => self.show_dialog(&ui::dialog(
                 Some(s::LOGOUT),
-                "Отключить аккаунт?",
-                "Ключ будет удалён с телефона. Сам ключ в Roblox продолжит действовать — отзовите его в Creator Dashboard, если он больше не нужен.",
-                &[("dismiss", "Отмена", "text"), ("cloud-disconnect-ok", "Отключить", "text danger")],
+                "Выйти из аккаунта?",
+                if self.cloud.is_cookie() {
+                    "Сеанс будет удалён с телефона. Другие аккаунты останутся."
+                } else {
+                    "Ключ будет удалён с телефона, другие аккаунты останутся. Сам ключ в Roblox продолжит действовать — отзовите его в Creator Dashboard, если он больше не нужен."
+                },
+                &[("dismiss", "Отмена", "text"), ("cloud-disconnect-ok", "Выйти", "text danger")],
             )),
             "cloud-disconnect-ok" => {
                 self.close_overlay();
+                self.cloud_view = CloudView::default();
                 cloud_disconnect();
             }
             "cloud-open" => {
@@ -1363,8 +1558,13 @@ impl App {
                     Some(s::PUBLISH),
                     "Опубликовать?",
                     &format!(
-                        "«{}» станет новой опубликованной версией: её получат новые серверы игры. Уже запущенные серверы доработают на старой.",
-                        ui::esc(name.trim_end_matches(".rbxl"))
+                        "«{}» станет новой опубликованной версией: её получат новые серверы игры. Уже запущенные серверы доработают на старой.{}",
+                        ui::esc(name.trim_end_matches(".rbxl")),
+                        if self.cloud_target.as_ref().is_some_and(|t| t.publish_only) {
+                            "<br><br>При входе через roblox.com Roblox сохраняет плейс только публикацией. Чтобы сохранять без публикации, подключите API-ключ."
+                        } else {
+                            ""
+                        }
                     ),
                     &[("dismiss", "Отмена", "text"), ("cloud-publish-ok", "Опубликовать", "filled")],
                 ));
@@ -1388,7 +1588,8 @@ impl App {
                 "Просмотр мест и моделей Roblox (.rbxl, .rbxm, .rbxlx, .rbxmx): иерархия Explorer, свойства объектов и редактор скриптов Luau с подсветкой.<br><br>Написано на Rust поверх парсеров rbx-native. Иконки — Material Symbols (Apache 2.0).",
                 &[("dismiss", "Закрыть", "text")],
             )),
-            "dismiss" | "close-sheet" => self.close_overlay(),
+            "dismiss" => self.dismiss(),
+            "close-sheet" => self.close_overlay(),
             "close-doc" => self.request_close(),
             "discard-close" => self.close_document(),
             "save-close" => {
@@ -1411,8 +1612,12 @@ impl App {
             "doc-menu" => {
                 let all = self.explorer.all_services();
                 let cloud = self.cloud_target.is_some();
+                let can_save = self
+                    .cloud_target
+                    .as_ref()
+                    .is_some_and(|target| !target.publish_only);
                 self.show_menu(&[
-                    cloud.then_some(("cloud-save", s::CLOUD_UPLOAD, "Сохранить в Roblox", "")),
+                    can_save.then_some(("cloud-save", s::CLOUD_UPLOAD, "Сохранить в Roblox", "")),
                     cloud.then_some(("cloud-publish", s::PUBLISH, "Опубликовать", "")),
                     Some(("save-as", s::SAVE_AS, "Сохранить копию…", "")),
                     None,
@@ -1651,8 +1856,10 @@ impl App {
                     Some(("revert", s::RESTART, "Отменить все правки", "")),
                     None,
                 ];
-                if self.cloud_target.is_some() {
-                    items.push(Some(("cloud-save", s::CLOUD_UPLOAD, "Сохранить в Roblox", "")));
+                if let Some(target) = self.cloud_target.as_ref() {
+                    if !target.publish_only {
+                        items.push(Some(("cloud-save", s::CLOUD_UPLOAD, "Сохранить в Roblox", "")));
+                    }
                     items.push(Some(("cloud-publish", s::PUBLISH, "Опубликовать", "")));
                 } else {
                     items.push(Some(("save", s::SAVE, "Сохранить файл", "")));
@@ -1767,6 +1974,13 @@ impl App {
                     self.refresh_completion();
                 }
             }
+            "iq" => {
+                let value = dom::input("iq")
+                    .map(|input| input.value())
+                    .unwrap_or_default();
+                dom::set_html("ilist", &crate::edit_ui::insert_list(&value));
+            }
+            "pc" => self.color_picked(),
             "fq" => {
                 let value = dom::input("fq")
                     .map(|input| input.value())
@@ -1792,6 +2006,24 @@ impl App {
         if ctrl && name.eq_ignore_ascii_case("s") && self.document.is_some() {
             self.save(AfterSave::Nothing);
             return true;
+        }
+        // Undo and redo of object edits, outside text fields.
+        let in_field = matches!(id, "q" | "iq" | "tx" | "pn" | "pc") || id.starts_with("pf");
+        if ctrl && self.screen == Screen::Doc && !in_field {
+            let lower = name.to_lowercase();
+            let act = match lower.as_str() {
+                "z" if key.shift_key() => Some("doc-redo"),
+                "z" => Some("doc-undo"),
+                "y" => Some("doc-redo"),
+                _ => None,
+            };
+            if let (Some(act), Some(app)) = (act, dom::by_id("app")) {
+                self.act(act, &app);
+                return true;
+            }
+        }
+        if name == "Enter" && (matches!(id, "tx" | "pn" | "iq") || id.starts_with("pf")) {
+            return self.dialog_enter(id);
         }
         match id {
             "ta" => {
@@ -1852,6 +2084,10 @@ impl App {
                 }
                 true
             }
+            "cloud-cookie" if name == "Enter" => {
+                self.act_by_name("cloud-connect-cookie");
+                true
+            }
             "cloud-place" if name == "Enter" => {
                 self.add_place();
                 true
@@ -1893,6 +2129,10 @@ impl App {
     /// Back: close what is on top. `false` when there is nothing left to
     /// close (the host then leaves the app).
     fn back(&mut self) -> bool {
+        if self.overlay == Overlay::Dialog {
+            self.dismiss();
+            return true;
+        }
         if self.overlay != Overlay::None {
             self.close_overlay();
             return true;

@@ -519,6 +519,7 @@ svg.i.xs { width: 16px; height: 16px; }
 .sg.k-fn .sk { color: var(--syn-function); }
 .sg.k-prop .sk { color: var(--syn-builtin); }
 .sg.k-ev .sk { color: var(--syn-constant); }
+.sg.k-obj .sk { color: var(--tertiary); }
 .sg.k-kw .sk { color: var(--syn-keyword); }
 .sg.k-cls .sk, .sg.k-lib .sk { color: var(--syn-string); }
 .sg.k-enum .sk { color: var(--syn-number); }
@@ -564,3 +565,59 @@ svg.i.xs { width: 16px; height: 16px; }
 @media (min-width: 720px) {
   .home { max-width: 720px; margin: 0 auto; width: 100%; }
 }
+
+/* ---- editing objects ---- */
+.sheet.still, .scrim.still { animation: none; }
+.scrim.over { z-index: 25; }
+.edit-row { margin: 0 -16px 8px; padding: 0 24px 8px; }
+.edit-row .chip, .gb.tags .chip { flex: none; }
+.chip.danger { color: var(--error); }
+.prop.ed { cursor: pointer; align-items: center; }
+.prop.ed > svg.i { width: 18px; height: 18px; flex: none; color: var(--on-surface-variant); opacity: 0.6; }
+.prop.def .v { color: var(--on-surface-variant); }
+.prop:not(.def) .k { color: var(--on-surface); font-weight: 500; }
+.group .gb .prop.add .k { font-weight: 400; }
+.prop.add { color: var(--primary); gap: 8px; }
+.prop.add .k { color: var(--primary); flex: 1; }
+.gb.tags { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px; }
+.chip.tagchip { padding-left: 8px; }
+.pick-list { display: flex; flex-direction: column; max-height: 46vh; overflow-y: auto; margin: 0 -8px; overscroll-behavior: contain; }
+.pick { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 8px; border-radius: 12px; font-size: 15px; text-align: left; color: var(--on-surface); }
+.pick .ic { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; flex: none; }
+.pick .ic svg { width: 20px; height: 20px; }
+.dialog .field { margin-top: 8px; }
+.field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); gap: 12px 8px; }
+.field-grid .field input { padding: 0 10px; }
+.field-grid .field input:focus { padding: 0 9px; }
+.color-pick { display: flex; align-items: center; gap: 12px; font-size: 14px; color: var(--on-surface-variant); }
+.color-pick input { width: 56px; height: 40px; border: 1px solid var(--outline); border-radius: 8px; padding: 2px; background: none; }
+.field-error { color: var(--error); font-size: 13px; line-height: 18px; }
+.type-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.doc-fab { bottom: calc(96px + var(--inset-bottom, 0px)); }
+.dialog .opt { height: 48px; flex: none; text-align: left; color: var(--on-surface); }
+
+/* ---- several Roblox accounts --------------------------------------------- */
+
+.chip-row.cloud-tabs { flex: none; padding-bottom: 2px; position: relative; }
+.chip-row.cloud-tabs .chip { flex: none; }
+.group-head { display: flex; align-items: center; gap: 4px; min-height: 40px; margin-left: -12px; }
+.group-head span { font: 500 16px/24px var(--font); color: var(--on-surface); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+details.card.more { background: var(--surface-container-low); border-radius: 16px; padding: 0 16px; font-size: 14px;
+  line-height: 20px; color: var(--on-surface-variant); }
+details.card.more > summary { list-style: none; cursor: pointer; min-height: 48px; display: flex; align-items: center;
+  font-weight: 500; color: var(--on-surface); -webkit-tap-highlight-color: transparent; }
+details.card.more > summary::-webkit-details-marker { display: none; }
+details.card.more > summary::after { content: ""; margin-left: auto; width: 8px; height: 8px; border: solid currentColor;
+  border-width: 0 2px 2px 0; transform: rotate(45deg); transition: transform .2s; }
+details.card.more[open] > summary::after { transform: rotate(-135deg); }
+details.card.more[open] { padding-bottom: 16px; }
+details.card.more[open] > :not(summary) { margin-top: 12px; }
+details.card.more[open] > summary + * { margin-top: 0; }
+details.card.more > .field { margin-top: 20px; }
+details.card.more .note { text-align: left; padding: 0; }
+details.card.more ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
+details.card.more ul { margin: 6px 0 0; padding-left: 18px; }
+details.card.more b { color: var(--on-surface); font-weight: 500; }
+details.card.more .btn.text { margin-left: -12px; }
+details.card.more .actions-row { justify-content: flex-start; }
+details.card.more .field .lbl { background: var(--surface-container-low); }

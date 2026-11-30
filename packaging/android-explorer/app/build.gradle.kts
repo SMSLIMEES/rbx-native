@@ -37,8 +37,12 @@ android {
         // what the viewer asks for too.
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        // CI passes its run number, so every build is newer than the one
+        // before and installs over it as an update (Android refuses an
+        // equal or lower versionCode). Local builds stay at 1.
+        val build = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
+        versionCode = build
+        versionName = "0.2.$build"
     }
 
     buildTypes {

@@ -342,6 +342,34 @@ impl WeakDom {
         siblings.insert(at, child);
     }
 
+    /// Moves `child` to position `index` among its siblings (clamped to the
+    /// end). Untracked like [`Self::place_after`]: order is not a property.
+    pub fn move_to_index(&mut self, child: Ref, index: usize) {
+        if !self.instances.contains_key(&child) {
+            return;
+        }
+        let siblings = match self.parents.get(&child).copied() {
+            Some(parent) => match self.instances.get_mut(&parent) {
+                Some(instance) => instance.children_mut(),
+                None => return,
+            },
+            None if self.unparented.contains(&child) => return,
+            None => &mut self.root_refs,
+        };
+        siblings.retain(|&sibling| sibling != child);
+        let at = index.min(siblings.len());
+        siblings.insert(at, child);
+    }
+
+    /// `child`'s position among its siblings.
+    pub fn index_in_parent(&self, child: Ref) -> Option<usize> {
+        let siblings = match self.parents.get(&child) {
+            Some(parent) => self.instances.get(parent)?.children(),
+            None => &self.root_refs,
+        };
+        siblings.iter().position(|&sibling| sibling == child)
+    }
+
     fn detach(&mut self, child: Ref) {
         match self.parents.remove(&child) {
             Some(old_parent) => {

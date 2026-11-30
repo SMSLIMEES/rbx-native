@@ -11,6 +11,8 @@
 pub mod cloud;
 pub mod complete;
 pub mod document;
+pub mod edit;
+pub mod edit_ui;
 pub mod explorer;
 pub mod highlight;
 pub mod history;

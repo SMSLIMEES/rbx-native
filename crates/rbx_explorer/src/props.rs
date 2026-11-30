@@ -20,10 +20,59 @@ pub enum Value {
     Ref(Option<Ref>, String),
 }
 
+/// How a property is edited (what dialog a tap opens).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// Shown only.
+    None,
+    Bool,
+    Text,
+    Int,
+    Float,
+    Vector2,
+    Vector3,
+    /// `Color3` or `Color3uint8`.
+    Color,
+    BrickColor,
+    /// One of an enum's items; the enum's name.
+    Enum(String),
+    UDim,
+    UDim2,
+    /// Position and orientation (degrees).
+    CFrame,
+    NumberRange,
+    /// An asset URL (`rbxassetid://…`).
+    Content,
+}
+
+impl Edit {
+    /// How many input fields the edit dialog shows, and their labels.
+    pub fn labels(&self) -> &'static [&'static str] {
+        match self {
+            Edit::None | Edit::Bool | Edit::Enum(_) | Edit::BrickColor => &[],
+            Edit::Text | Edit::Content => &["Значение"],
+            Edit::Int | Edit::Float => &["Число"],
+            Edit::Vector2 => &["X", "Y"],
+            Edit::Vector3 => &["X", "Y", "Z"],
+            Edit::Color => &["R", "G", "B"],
+            Edit::UDim => &["Scale", "Offset"],
+            Edit::UDim2 => &["X Scale", "X Offset", "Y Scale", "Y Offset"],
+            Edit::CFrame => &["X", "Y", "Z", "Поворот X°", "Поворот Y°", "Поворот Z°"],
+            Edit::NumberRange => &["Мин", "Макс"],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Property {
     pub name: String,
     pub value: Value,
+    /// What to pass to [`crate::edit`] to change it: the property's name,
+    /// or the attribute's.
+    pub key: String,
+    pub edit: Edit,
+    /// Whether the file stores it (otherwise it is the class default).
+    pub stored: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,14 +175,21 @@ pub fn sheet(dom: &WeakDom, referent: Ref) -> Vec<Group> {
     };
 
     let data = (rank("Data"), "Data".to_string());
+    let name_edit = Edit::Text;
     groups.entry(data.clone()).or_default().extend([
         Property {
             name: "Name".into(),
             value: Value::Text(instance.name().to_string()),
+            key: "Name".into(),
+            edit: name_edit,
+            stored: true,
         },
         Property {
             name: "ClassName".into(),
             value: Value::Text(class.to_string()),
+            key: "ClassName".into(),
+            edit: Edit::None,
+            stored: true,
         },
     ]);
     if let Some(source) = instance.properties().get("Source") {
@@ -150,23 +206,34 @@ pub fn sheet(dom: &WeakDom, referent: Ref) -> Vec<Group> {
                 plural(lines, "строка", "строки", "строк"),
                 human_bytes(text.len())
             )),
+            key: "Source".into(),
+            edit: Edit::None,
+            stored: true,
         });
     }
 
-    for (key, value) in instance.properties() {
-        if SKIPPED.contains(&key.as_str()) {
-            continue;
-        }
-        let name = database.canonical_name(class, key);
-        if name == "Name" {
-            continue;
-        }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let add = |groups: &mut BTreeMap<(usize, String), Vec<Property>>,
+               name: &str,
+               value: &Variant,
+               stored: bool| {
         let descriptor = database.resolve_property(class, name);
+        let visible = descriptor.is_some_and(|d| !d.is_hidden());
         let category = match descriptor {
-            Some(descriptor) if !descriptor.is_hidden() => descriptor.category.as_str(),
+            Some(descriptor) if visible => descriptor.category.as_str(),
             _ => "Other",
         };
-        let enum_type = descriptor.map(|descriptor| descriptor.value_type.as_str());
+        let value_type = descriptor.map(|descriptor| descriptor.value_type.as_str());
+        // `CanSave: false` often only means the file keeps it under another
+        // name (`size`, `Color3uint8`): that one is written instead.
+        let read_only = descriptor.is_some_and(|d| {
+            d.tags.iter().any(|tag| tag == "ReadOnly")
+                || (d.is_read_only()
+                    && !database
+                        .stored_names(class, name)
+                        .iter()
+                        .any(|stored| *stored != name))
+        });
         let key_rank = if category == "Other" {
             usize::MAX
         } else {
@@ -177,11 +244,45 @@ pub fn sheet(dom: &WeakDom, referent: Ref) -> Vec<Group> {
             .or_default()
             .push(Property {
                 name: name.to_string(),
-                value: describe(dom, value, enum_type),
+                value: describe(dom, value, value_type),
+                key: name.to_string(),
+                edit: if read_only {
+                    Edit::None
+                } else {
+                    edit_for(value, value_type)
+                },
+                stored,
             });
+    };
+
+    for (key, value) in instance.properties() {
+        if SKIPPED.contains(&key.as_str()) {
+            continue;
+        }
+        let name = database.canonical_name(class, key);
+        if name == "Name" || !seen.insert(name.to_string()) {
+            continue;
+        }
+        add(&mut groups, name, value, true);
+    }
+    // What the file leaves out reads as the class default: Studio lists
+    // those too, and a new instance has nothing stored at all.
+    for (name, value) in database.default_values(class) {
+        let name = database.canonical_name(class, name);
+        if SKIPPED.contains(&name) || name == "Name" || seen.contains(name) {
+            continue;
+        }
+        let Some(descriptor) = database.resolve_property(class, name) else {
+            continue;
+        };
+        if descriptor.is_hidden() || descriptor.is_deprecated() {
+            continue;
+        }
+        seen.insert(name.to_string());
+        add(&mut groups, name, value, false);
     }
 
-    let mut out: Vec<Group> = groups
+    groups
         .into_iter()
         .map(|((_, category), mut properties)| {
             if category != "Data" {
@@ -192,32 +293,269 @@ pub fn sheet(dom: &WeakDom, referent: Ref) -> Vec<Group> {
                 properties,
             }
         })
-        .collect();
+        .collect()
+}
 
-    let attributes = instance.attributes();
-    if !attributes.is_empty() {
-        out.push(Group {
-            title: "Атрибуты".into(),
-            properties: attributes
-                .iter()
-                .map(|(name, value)| Property {
-                    name: name.clone(),
-                    value: describe(dom, value, None),
-                })
-                .collect(),
-        });
+/// The instance's attributes, by name.
+pub fn attributes(dom: &WeakDom, referent: Ref) -> Vec<Property> {
+    let Some(instance) = dom.get(referent) else {
+        return Vec::new();
+    };
+    instance
+        .attributes()
+        .into_iter()
+        .map(|(name, value)| Property {
+            value: describe(dom, &value, None),
+            edit: match &value {
+                Variant::Enum(_) => Edit::None,
+                value => edit_for(value, None),
+            },
+            key: name.clone(),
+            name,
+            stored: true,
+        })
+        .collect()
+}
+
+/// How `value` (of the dump's `value_type`) is edited.
+pub fn edit_for(value: &Variant, value_type: Option<&str>) -> Edit {
+    match value {
+        Variant::Bool(_) => Edit::Bool,
+        Variant::String(_) => Edit::Text,
+        Variant::Int32(_) | Variant::Int64(_) => Edit::Int,
+        Variant::Float32(_) | Variant::Float64(_) => Edit::Float,
+        Variant::Vector2(_) => Edit::Vector2,
+        Variant::Vector3(_) | Variant::Vector3int16 { .. } => Edit::Vector3,
+        Variant::Color3(_) | Variant::Color3uint8 { .. } => Edit::Color,
+        Variant::BrickColor(_) => Edit::BrickColor,
+        Variant::Enum(_) => match value_type {
+            Some(name) if ReflectionDatabase::shared().enum_items(name).is_some() => {
+                Edit::Enum(name.to_string())
+            }
+            _ => Edit::None,
+        },
+        Variant::UDim(_) => Edit::UDim,
+        Variant::UDim2(_) => Edit::UDim2,
+        Variant::CFrame(_) => Edit::CFrame,
+        Variant::NumberRange(_) => Edit::NumberRange,
+        Variant::Content(Content::None | Content::Uri(_)) => Edit::Content,
+        _ => Edit::None,
     }
-    let tags = instance.tags();
-    if !tags.is_empty() {
-        out.push(Group {
-            title: "Теги".into(),
-            properties: vec![Property {
-                name: plural(tags.len(), "тег", "тега", "тегов"),
-                value: Value::Text(tags.join(", ")),
-            }],
-        });
+}
+
+/// The edit dialog's fields, filled from `value`.
+pub fn fields(value: &Variant) -> Vec<String> {
+    let n = |value: f32| number_exact(f64::from(value));
+    match value {
+        Variant::String(text) => vec![text.clone()],
+        Variant::Content(Content::Uri(uri)) => vec![uri.clone()],
+        Variant::Content(_) => vec![String::new()],
+        Variant::Int32(v) => vec![v.to_string()],
+        Variant::Int64(v) => vec![v.to_string()],
+        Variant::Float32(v) => vec![n(*v)],
+        Variant::Float64(v) => vec![number_exact(*v)],
+        Variant::Vector2(v) => vec![n(v.x), n(v.y)],
+        Variant::Vector3(v) => vec![n(v.x), n(v.y), n(v.z)],
+        Variant::Vector3int16 { x, y, z } => vec![x.to_string(), y.to_string(), z.to_string()],
+        Variant::Color3(color) => color8(color).iter().map(u8::to_string).collect(),
+        Variant::Color3uint8 { r, g, b } => vec![r.to_string(), g.to_string(), b.to_string()],
+        Variant::UDim(u) => vec![n(u.scale), u.offset.to_string()],
+        Variant::UDim2(u) => vec![
+            n(u.x.scale),
+            u.x.offset.to_string(),
+            n(u.y.scale),
+            u.y.offset.to_string(),
+        ],
+        Variant::CFrame(c) => {
+            let [x, y, z] = orientation(c);
+            vec![
+                n(c.position.x),
+                n(c.position.y),
+                n(c.position.z),
+                number(x),
+                number(y),
+                number(z),
+            ]
+        }
+        Variant::NumberRange(r) => vec![n(r.min), n(r.max)],
+        _ => Vec::new(),
     }
-    out
+}
+
+/// A number as typed: `1,5` and `1.5` alike, simple sums like `4*2`.
+pub fn parse_number(text: &str) -> Result<f64, String> {
+    let text = text.trim().replace(',', ".").replace('−', "-");
+    if text.is_empty() {
+        return Err("пустое поле".into());
+    }
+    if let Ok(value) = text.parse::<f64>() {
+        return Ok(value);
+    }
+    // One operator between two numbers: `16*4`, `10/3`, `-2+5`.
+    for op in ['+', '*', '/', '-'] {
+        if let Some(at) = text[1..].rfind(op).map(|at| at + 1) {
+            let (left, right) = (&text[..at], &text[at + 1..]);
+            if let (Ok(a), Ok(b)) = (left.trim().parse::<f64>(), right.trim().parse::<f64>()) {
+                return Ok(match op {
+                    '+' => a + b,
+                    '-' => a - b,
+                    '*' => a * b,
+                    _ => a / b,
+                });
+            }
+        }
+    }
+    Err(format!("«{text}» — не число"))
+}
+
+/// The value the edit dialog's `fields` describe.
+pub fn parse(edit: &Edit, fields: &[String]) -> Result<Variant, String> {
+    let get = |index: usize| -> Result<f64, String> {
+        let text = fields.get(index).ok_or("не хватает полей")?;
+        parse_number(text)
+    };
+    let f = |index: usize| get(index).map(|v| v as f32);
+    Ok(match edit {
+        Edit::None | Edit::Enum(_) | Edit::BrickColor => return Err("не редактируется".into()),
+        Edit::Bool => Variant::Bool(fields.first().is_some_and(|v| v == "true")),
+        Edit::Text => Variant::String(fields.first().cloned().unwrap_or_default()),
+        Edit::Content => {
+            let text = fields
+                .first()
+                .map(|t| t.trim().to_string())
+                .unwrap_or_default();
+            // A bare number is an asset id.
+            let text = if !text.is_empty() && text.chars().all(|ch| ch.is_ascii_digit()) {
+                format!("rbxassetid://{text}")
+            } else {
+                text
+            };
+            Variant::Content(if text.is_empty() {
+                Content::None
+            } else {
+                Content::Uri(text)
+            })
+        }
+        Edit::Int => {
+            let value = get(0)?;
+            if value.fract() != 0.0 {
+                return Err("нужно целое число".into());
+            }
+            Variant::Int64(value as i64)
+        }
+        Edit::Float => Variant::Float64(get(0)?),
+        Edit::Vector2 => Variant::Vector2(rbx_dom::Vector2Data { x: f(0)?, y: f(1)? }),
+        Edit::Vector3 => Variant::Vector3(rbx_dom::Vector3Data {
+            x: f(0)?,
+            y: f(1)?,
+            z: f(2)?,
+        }),
+        Edit::Color => {
+            let first = fields.first().map(|t| t.trim()).unwrap_or_default();
+            let rgb = if let Some(hex) = first.strip_prefix('#') {
+                parse_hex(hex).ok_or("цвет в виде #RRGGBB")?
+            } else {
+                let channel = |index: usize| -> Result<u8, String> {
+                    let value = get(index)?;
+                    if !(0.0..=255.0).contains(&value) {
+                        return Err("каналы цвета — от 0 до 255".into());
+                    }
+                    Ok(value.round() as u8)
+                };
+                [channel(0)?, channel(1)?, channel(2)?]
+            };
+            Variant::Color3(Color3Data {
+                r: f32::from(rgb[0]) / 255.0,
+                g: f32::from(rgb[1]) / 255.0,
+                b: f32::from(rgb[2]) / 255.0,
+            })
+        }
+        Edit::UDim => Variant::UDim(UDim {
+            scale: f(0)?,
+            offset: get(1)?.round() as i32,
+        }),
+        Edit::UDim2 => Variant::UDim2(rbx_dom::UDim2 {
+            x: UDim {
+                scale: f(0)?,
+                offset: get(1)?.round() as i32,
+            },
+            y: UDim {
+                scale: f(2)?,
+                offset: get(3)?.round() as i32,
+            },
+        }),
+        Edit::CFrame => Variant::CFrame(CFrameData {
+            position: rbx_dom::Vector3Data {
+                x: f(0)?,
+                y: f(1)?,
+                z: f(2)?,
+            },
+            rotation: from_orientation(get(3)?, get(4)?, get(5)?),
+        }),
+        Edit::NumberRange => {
+            let (min, max) = (f(0)?, f(1)?);
+            if min > max {
+                return Err("минимум больше максимума".into());
+            }
+            Variant::NumberRange(rbx_dom::NumberRange { min, max })
+        }
+    })
+}
+
+fn parse_hex(hex: &str) -> Option<[u8; 3]> {
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
+/// `CFrame.fromOrientation(rx, ry, rz)` (degrees): Y, then X, then Z.
+pub fn from_orientation(x: f64, y: f64, z: f64) -> [f32; 9] {
+    let (sx, cx) = x.to_radians().sin_cos();
+    let (sy, cy) = y.to_radians().sin_cos();
+    let (sz, cz) = z.to_radians().sin_cos();
+    // Ry * Rx * Rz, row-major like `CFrameData::rotation`.
+    let m = [
+        cy * cz + sy * sx * sz,
+        -cy * sz + sy * sx * cz,
+        sy * cx,
+        cx * sz,
+        cx * cz,
+        -sx,
+        -sy * cz + cy * sx * sz,
+        sy * sz + cy * sx * cz,
+        cy * cx,
+    ];
+    m.map(|v| {
+        let v = v as f32;
+        // Exact zeros and ones for the common right angles.
+        if v.abs() < 1e-7 {
+            0.0
+        } else {
+            v
+        }
+    })
+}
+
+/// A number as an edit field shows it: every digit it has, no trailing
+/// zeros (unlike [`number`], which rounds for display).
+fn number_exact(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{value:.0}");
+    }
+    let text = format!("{value}");
+    // f32 widened to f64 shows noise (0.30000001192…): shorten it.
+    let short = format!("{:.6}", value);
+    let short = short
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string();
+    if short.len() < text.len() && (short.parse::<f64>().unwrap_or(f64::NAN) - value).abs() < 1e-6 {
+        short
+    } else {
+        text
+    }
 }
 
 /// `count` with the Russian noun form that goes with it.
@@ -571,5 +909,92 @@ mod tests {
             Value::Color([91, 154, 76], "91, 154, 76".into())
         );
         assert_eq!(find("Material"), Value::Text("Wood".into()));
+        // Defaults are listed too, and say how they are edited.
+        let all_props: Vec<&Property> = groups.iter().flat_map(|g| &g.properties).collect();
+        let transparency = all_props.iter().find(|p| p.name == "Transparency").unwrap();
+        assert!(!transparency.stored);
+        assert_eq!(transparency.edit, Edit::Float);
+        let material = all_props.iter().find(|p| p.name == "Material").unwrap();
+        assert_eq!(material.edit, Edit::Enum("Material".into()));
+        assert!(material.stored);
+        for name in ["Size", "Color", "CFrame"] {
+            let property = all_props.iter().find(|p| p.name == name).unwrap();
+            assert_ne!(property.edit, Edit::None, "{name}");
+        }
+        let class_name = all_props.iter().find(|p| p.name == "ClassName").unwrap();
+        assert_eq!(class_name.edit, Edit::None);
+        // Each canonical name once (Color3uint8 is Color).
+        assert_eq!(all_props.iter().filter(|p| p.name == "Color").count(), 1);
+        assert!(all_props.iter().all(|p| p.name != "Color3uint8"));
+    }
+
+    #[test]
+    fn fields_parse_back_to_the_value() {
+        let cases = [
+            Variant::Vector3(Vector3Data {
+                x: 1.5,
+                y: -2.0,
+                z: 0.3,
+            }),
+            Variant::UDim2(rbx_dom::UDim2 {
+                x: UDim {
+                    scale: 0.5,
+                    offset: -10,
+                },
+                y: UDim {
+                    scale: 1.0,
+                    offset: 4,
+                },
+            }),
+            Variant::NumberRange(rbx_dom::NumberRange { min: 1.0, max: 2.5 }),
+        ];
+        for value in cases {
+            let edit = edit_for(&value, None);
+            let back = parse(&edit, &fields(&value)).unwrap();
+            assert_eq!(back, value);
+        }
+        assert_eq!(fields(&Variant::Float32(0.3)), ["0.3"]);
+        assert_eq!(parse_number("1,5").unwrap(), 1.5);
+        assert_eq!(parse_number("16*4").unwrap(), 64.0);
+        assert_eq!(parse_number("-2+5").unwrap(), 3.0);
+        assert!(parse_number("abc").is_err());
+        assert_eq!(
+            parse(&Edit::Color, &["#ff8000".into()]).unwrap(),
+            Variant::Color3(Color3Data {
+                r: 1.0,
+                g: 128.0 / 255.0,
+                b: 0.0
+            })
+        );
+        assert!(parse(&Edit::Color, &["300".into(), "0".into(), "0".into()]).is_err());
+        assert_eq!(
+            parse(&Edit::Content, &["123".into()]).unwrap(),
+            Variant::Content(Content::Uri("rbxassetid://123".into()))
+        );
+        assert!(parse(&Edit::Int, &["1.5".into()]).is_err());
+    }
+
+    #[test]
+    fn orientation_round_trips() {
+        for (x, y, z) in [(0.0, 90.0, 0.0), (30.0, -45.0, 10.0), (-80.0, 170.0, 60.0)] {
+            let rotation = from_orientation(x, y, z);
+            let cframe = CFrameData {
+                position: Vector3Data {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                rotation,
+            };
+            let [bx, by, bz] = orientation(&cframe);
+            assert!(
+                (bx - x).abs() < 1e-3 && (by - y).abs() < 1e-3 && (bz - z).abs() < 1e-3,
+                "{x} {y} {z} -> {bx} {by} {bz}"
+            );
+        }
+        assert_eq!(
+            from_orientation(0.0, 90.0, 0.0),
+            [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0]
+        );
     }
 }

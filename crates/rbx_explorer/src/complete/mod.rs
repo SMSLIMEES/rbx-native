@@ -9,11 +9,16 @@
 //!    and `for _, child in folder:GetChildren()` loops;
 //!  - inside the string of `GetService("`, `Instance.new("`, `IsA("` and
 //!    friends, the service or class names;
-//!  - elsewhere, keywords, globals, libraries and the script's own names.
+//!  - elsewhere, keywords, globals, libraries and the script's own names;
+//!  - given the open place ([`World`]), the objects in it: `workspace.`
+//!    lists the Workspace's children, `script.Parent.` the script's
+//!    siblings, `:WaitForChild("` the children's names.
 
 pub mod api;
 
 use std::collections::BTreeSet;
+
+use rbx_dom::{Ref, WeakDom};
 
 use crate::highlight::{lex_line, line_states, Class as Token, State};
 use api::{data_type, library, Api, MemberKind, TypeRef};
@@ -29,6 +34,23 @@ pub enum Kind {
     Event,
     Class,
     Enum,
+    /// An object in the place (a child found by name).
+    Object,
+}
+
+/// The place the script is in, so suggestions know its objects.
+#[derive(Clone, Copy)]
+pub struct World<'a> {
+    pub dom: &'a WeakDom,
+    /// The script being edited.
+    pub script: Option<Ref>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    /// The `DataModel` (`game`): a place's root services are its children.
+    Game,
+    Ref(Ref),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +106,17 @@ const LIKELY_CLASSES: &[&str] = &[
 
 /// What the script itself is, so `script.` knows its class.
 pub fn complete(text: &str, caret: usize, script_class: &str, api: &Api) -> Option<Completion> {
+    complete_in(text, caret, script_class, api, None)
+}
+
+/// [`complete`], knowing the place's objects.
+pub fn complete_in(
+    text: &str,
+    caret: usize,
+    script_class: &str,
+    api: &Api,
+    world: Option<World<'_>>,
+) -> Option<Completion> {
     if caret > text.len() || !text.is_char_boundary(caret) {
         return None;
     }
@@ -104,6 +137,7 @@ pub fn complete(text: &str, caret: usize, script_class: &str, api: &Api) -> Opti
         text,
         api,
         script_class,
+        world,
     };
     let candidates = match lexical_place(text, start) {
         Place::Comment => return None,
@@ -231,7 +265,8 @@ enum Part {
     Name(char, String),
     /// A call's argument text.
     Call(String),
-    Index,
+    /// `[…]`: the key, when it is a string literal.
+    Index(Option<String>),
 }
 
 /// The chain of names and calls ending just before byte `end`, such as
@@ -270,7 +305,7 @@ fn chain_before(text: &str, end: usize) -> Option<Vec<Part>> {
             parts.push(if byte == b')' {
                 Part::Call(text[cursor + 1..close].to_string())
             } else {
-                Part::Index
+                Part::Index(string_arg(&text[cursor + 1..close]).map(str::to_string))
             });
             index = cursor;
             continue;
@@ -350,12 +385,15 @@ enum Ty {
     EnumType(String),
     /// An event, with its handler's parameter types.
     Signal(Vec<TypeRef>),
+    /// An object of the place, and its class.
+    Object(Node, String),
 }
 
 struct Context<'a> {
     text: &'a str,
     api: &'a Api,
     script_class: &'a str,
+    world: Option<World<'a>>,
 }
 
 impl Context<'_> {
@@ -400,7 +438,14 @@ impl Context<'_> {
                         index += 1;
                     }
                 }
-                Part::Call(_) | Part::Index => {
+                Part::Index(Some(key)) => {
+                    ty = match &ty {
+                        Ty::Object(node, _) => self.child(*node, key).unwrap_or(Ty::Unknown),
+                        _ => Ty::Unknown,
+                    };
+                    index += 1;
+                }
+                Part::Call(_) | Part::Index(None) => {
                     ty = Ty::Unknown;
                     index += 1;
                 }
@@ -413,6 +458,22 @@ impl Context<'_> {
         if depth < 6 {
             if let Some(ty) = self.declared(name, at, depth) {
                 return ty;
+            }
+        }
+        if let Some(world) = self.world {
+            match name {
+                "game" | "Game" => return Ty::Object(Node::Game, "DataModel".into()),
+                "workspace" | "Workspace" => {
+                    if let Some(ty) = self.service("Workspace") {
+                        return ty;
+                    }
+                }
+                "script" => {
+                    if let Some(script) = world.script.filter(|r| world.dom.get(*r).is_some()) {
+                        return self.object(script);
+                    }
+                }
+                _ => {}
             }
         }
         if let Some((_, class)) = api::GLOBAL_OBJECTS
@@ -438,6 +499,31 @@ impl Context<'_> {
 
     fn field(&self, ty: &Ty, name: &str) -> Ty {
         match ty {
+            Ty::Object(node, class) => {
+                if name == "Parent" {
+                    return self.parent(*node);
+                }
+                if *node == Node::Game {
+                    if let Some(ty) = self.service(name) {
+                        return ty;
+                    }
+                }
+                let member = self.api.member(class, name);
+                match member {
+                    // A property beats a child of the same name, in Roblox
+                    // too; but an instance-typed one (`Workspace.Terrain`)
+                    // is that child more often than not.
+                    Some(member)
+                        if member.kind != MemberKind::Property
+                            || !matches!(member.ty, TypeRef::Class(_)) =>
+                    {
+                        self.field(&Ty::Class(class.clone()), name)
+                    }
+                    _ => self
+                        .child(*node, name)
+                        .unwrap_or_else(|| self.field(&Ty::Class(class.clone()), name)),
+                }
+            }
             Ty::Class(class) => match self
                 .api
                 .member(class, name)
@@ -473,6 +559,38 @@ impl Context<'_> {
 
     fn call(&self, ty: &Ty, sep: char, name: &str, args: &str) -> Ty {
         match ty {
+            Ty::Object(node, class) if sep == ':' => {
+                let arg = string_arg(args);
+                let found = match name {
+                    "GetService" | "FindService" if *node == Node::Game => {
+                        arg.and_then(|arg| self.service(arg))
+                    }
+                    "WaitForChild" | "FindFirstChild" => arg.and_then(|arg| self.child(*node, arg)),
+                    "FindFirstChildOfClass" | "FindFirstChildWhichIsA" => arg.and_then(|arg| {
+                        let world = self.world?;
+                        self.children(*node)
+                            .into_iter()
+                            .find(|r| world.dom.get(*r).is_some_and(|i| i.class() == arg))
+                            .map(|r| self.object(r))
+                    }),
+                    "FindFirstAncestor" => arg.and_then(|arg| {
+                        let world = self.world?;
+                        let Node::Ref(mut at) = *node else {
+                            return None;
+                        };
+                        while let Some(parent) = world.dom.parent(at) {
+                            if world.dom.get(parent)?.name() == arg {
+                                return Some(self.object(parent));
+                            }
+                            at = parent;
+                        }
+                        None
+                    }),
+                    "Clone" => Some(ty.clone()),
+                    _ => None,
+                };
+                found.unwrap_or_else(|| self.call(&Ty::Class(class.clone()), sep, name, args))
+            }
             Ty::Class(class) if sep == ':' => {
                 let class_arg = || {
                     string_arg(args)
@@ -527,6 +645,68 @@ impl Context<'_> {
                 .and_then(|members| members.iter().find(|(member, _, _)| *member == name))
                 .map_or(Ty::Unknown, |(_, _, result)| self.named(result)),
             _ => Ty::Unknown,
+        }
+    }
+
+    // ---- the place's objects ---------------------------------------------
+
+    fn object(&self, referent: Ref) -> Ty {
+        let class = self
+            .world
+            .and_then(|world| world.dom.get(referent))
+            .map_or("Instance", |instance| instance.class());
+        Ty::Object(Node::Ref(referent), class.to_string())
+    }
+
+    fn children(&self, node: Node) -> Vec<Ref> {
+        let Some(world) = self.world else {
+            return Vec::new();
+        };
+        match node {
+            Node::Game => world.dom.root_refs().to_vec(),
+            Node::Ref(referent) => world
+                .dom
+                .get(referent)
+                .map(|instance| instance.children().to_vec())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The first child named `name`, as Roblox's `FindFirstChild` finds it.
+    fn child(&self, node: Node, name: &str) -> Option<Ty> {
+        let world = self.world?;
+        self.children(node)
+            .into_iter()
+            .find(|r| world.dom.get(*r).is_some_and(|i| i.name() == name))
+            .map(|r| self.object(r))
+    }
+
+    /// A service at the place's root, by class (or name).
+    fn service(&self, name: &str) -> Option<Ty> {
+        let world = self.world?;
+        let roots = world.dom.root_refs();
+        roots
+            .iter()
+            .find(|r| world.dom.get(**r).is_some_and(|i| i.class() == name))
+            .or_else(|| {
+                roots
+                    .iter()
+                    .find(|r| world.dom.get(**r).is_some_and(|i| i.name() == name))
+            })
+            .map(|r| self.object(*r))
+    }
+
+    fn parent(&self, node: Node) -> Ty {
+        let (Some(world), Node::Ref(referent)) = (self.world, node) else {
+            return Ty::Unknown;
+        };
+        match world.dom.parent(referent) {
+            Some(parent) => self.object(parent),
+            // A root of a place is a service, whose parent is `game`.
+            None if self.service("Workspace").is_some() => {
+                Ty::Object(Node::Game, "DataModel".into())
+            }
+            None => Ty::Unknown,
         }
     }
 
@@ -737,6 +917,29 @@ impl Context<'_> {
     fn members(&self, ty: &Ty, sep: char) -> Vec<Suggestion> {
         let mut out = Vec::new();
         match ty {
+            Ty::Object(node, class) => {
+                out = self.members(&Ty::Class(class.clone()), sep);
+                if sep == '.' && *node != Node::Game {
+                    let taken: BTreeSet<String> =
+                        out.iter().map(|item| item.label.clone()).collect();
+                    let mut seen = BTreeSet::new();
+                    if let Some(world) = self.world {
+                        for child in self.children(*node) {
+                            let Some(instance) = world.dom.get(child) else {
+                                continue;
+                            };
+                            let name = instance.name();
+                            let simple = !name.is_empty()
+                                && name.bytes().all(is_ident)
+                                && !name.as_bytes()[0].is_ascii_digit()
+                                && !is_keyword(name);
+                            if simple && !taken.contains(name) && seen.insert(name.to_string()) {
+                                out.push(named(name, Kind::Object, instance.class()));
+                            }
+                        }
+                    }
+                }
+            }
             Ty::Class(class) => {
                 for member in self.api.members(class) {
                     match (member.kind, sep) {
@@ -849,6 +1052,26 @@ impl Context<'_> {
         }
         let function = &paren[word_start..];
         let receiver = paren[..word_start].trim_end();
+        if matches!(function, "WaitForChild" | "FindFirstChild") {
+            let colon = receiver.len().checked_sub(1)?;
+            if !receiver.ends_with(':') {
+                return None;
+            }
+            let parts = chain_before(self.text, colon)?;
+            let Ty::Object(node, _) = self.resolve(&parts, chain_start(self.text, colon), 0) else {
+                return None;
+            };
+            let world = self.world?;
+            let mut seen = BTreeSet::new();
+            return Some(
+                self.children(node)
+                    .into_iter()
+                    .filter_map(|child| world.dom.get(child))
+                    .filter(|instance| seen.insert(instance.name().to_string()))
+                    .map(|instance| named(instance.name(), Kind::Object, instance.class()))
+                    .collect(),
+            );
+        }
         let names: Vec<(&str, Kind, &str)> = match function {
             "GetService" | "FindService" => self
                 .api
@@ -873,7 +1096,7 @@ impl Context<'_> {
                     let parts = chain_before(self.text, colon)?;
                     let ty = self.resolve(&parts, chain_start(self.text, colon), 0);
                     let class = match ty {
-                        Ty::Class(class) => class,
+                        Ty::Class(class) | Ty::Object(_, class) => class,
                         _ => "Instance".to_string(),
                     };
                     return Some(
@@ -1047,10 +1270,13 @@ fn rank(candidates: Vec<Suggestion>, prefix: &str, members: bool) -> Vec<Suggest
         if !members {
             return 0;
         }
+        // The place's own objects first: `workspace.` is mostly typed to
+        // reach one of them.
         match item.kind {
-            Kind::Event => 1,
-            Kind::Variable => 2,
-            _ => 0,
+            Kind::Object => 0,
+            Kind::Event => 2,
+            Kind::Variable => 3,
+            _ => 1,
         }
     };
     let lower = prefix.to_lowercase();

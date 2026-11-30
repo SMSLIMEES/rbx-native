@@ -209,3 +209,80 @@ fn ranking() {
     let player = "local player = game:GetService(\"Players\").LocalPlayer\nplayer.Ch|";
     assert_eq!(labels(player)[0], "Character");
 }
+
+/// A small place: Workspace with a model holding a script, and
+/// ReplicatedStorage with a remote.
+fn world() -> (WeakDom, Ref) {
+    let mut dom = WeakDom::new();
+    let workspace = dom.new_instance("Workspace", "Workspace", None);
+    let car = dom.new_instance("Model", "Car", Some(workspace));
+    dom.new_instance("Part", "Body", Some(car));
+    dom.new_instance("Seat", "Driver Seat", Some(car));
+    dom.new_instance("Part", "end", Some(car));
+    let script = dom.new_instance("Script", "Drive", Some(car));
+    let storage = dom.new_instance("ReplicatedStorage", "ReplicatedStorage", None);
+    dom.new_instance("RemoteEvent", "Honk", Some(storage));
+    (dom, script)
+}
+
+fn world_labels(source: &str) -> Vec<(String, String)> {
+    let (dom, script) = world();
+    let caret = source.find('|').expect("a caret");
+    let text = source.replacen('|', "", 1);
+    let world = World {
+        dom: &dom,
+        script: Some(script),
+    };
+    complete_in(&text, caret, "Script", Api::shared(), Some(world)).map_or_else(Vec::new, |c| {
+        c.items
+            .into_iter()
+            .map(|item| (item.label, item.detail))
+            .collect()
+    })
+}
+
+fn world_has(source: &str, label: &str) -> bool {
+    world_labels(source).iter().any(|(item, _)| item == label)
+}
+
+#[test]
+fn objects_of_the_place() {
+    // Children by name, with their class.
+    let items = world_labels("workspace.|");
+    assert_eq!(items[0], ("Car".into(), "Model".into()), "objects first");
+    assert!(items.contains(&("Car".into(), "Model".into())), "{items:?}");
+    assert!(world_has("workspace.Car.|", "Body"));
+    assert!(world_has("game.Workspace.Car.|", "Drive"));
+    // Names that are not identifiers (or are keywords) are left out.
+    assert!(!world_has("workspace.Car.|", "Driver Seat"));
+    assert!(!world_has("workspace.Car.|", "end"));
+    // ...but offered in strings.
+    assert!(world_has("workspace.Car:WaitForChild(\"|", "Driver Seat"));
+    // A child's members are its class's.
+    assert!(world_has("workspace.Car.Body.|", "Anchored"));
+    assert!(world_has("workspace.Car.Body:|", "GetMass"));
+    // The script's own place.
+    assert!(world_has("script.Parent.|", "Body"));
+    assert!(world_has("script.Parent:|", "GetPivot"));
+    assert!(world_has("script.Parent.Parent.|", "Car"));
+    assert!(world_has("local car = script.Parent\ncar.|", "Body"));
+    // Services, whichever way they are reached.
+    assert!(world_has("game.ReplicatedStorage.|", "Honk"));
+    assert!(world_has(
+        "game:GetService(\"ReplicatedStorage\").|",
+        "Honk"
+    ));
+    assert!(world_has(
+        "local rs = game:GetService(\"ReplicatedStorage\")\nrs.Honk:|",
+        "FireAllClients"
+    ));
+    assert!(world_has(
+        "workspace:WaitForChild(\"Car\"):FindFirstChild(\"Body\").|",
+        "Size"
+    ));
+    assert!(world_has("workspace.Car[\"Driver Seat\"].|", "Occupant"));
+    // `game.` still lists every service, and members still come first.
+    assert!(world_has("game.|", "Players"));
+    // Unknown children fall back to Instance members.
+    assert!(world_has("workspace.Nope.|", "Parent"));
+}

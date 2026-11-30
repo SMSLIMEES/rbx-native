@@ -79,15 +79,23 @@ pub fn script_kind(dom: &WeakDom, referent: Ref) -> Option<ScriptKind> {
 
 /// An opened file.
 pub struct Document {
-    dom: WeakDom,
+    pub(crate) dom: WeakDom,
     name: String,
     format: Format,
-    kind: Kind,
+    pub(crate) kind: Kind,
     byte_len: usize,
-    instance_count: usize,
+    pub(crate) instance_count: usize,
     /// The `Source` each edited script had when it was opened or last saved,
     /// so editing a script back to what it was clears its "edited" mark.
     originals: HashMap<Ref, String>,
+    /// Changes to instances (see [`crate::edit`]), newest last.
+    pub(crate) undo: Vec<crate::edit::Op>,
+    pub(crate) redo: Vec<crate::edit::Op>,
+    /// `undo.len()` when the file was opened or saved; `None` once that
+    /// state can no longer be reached.
+    pub(crate) saved_at: Option<usize>,
+    /// Deleted subtrees, kept for undo.
+    pub(crate) trash: WeakDom,
 }
 
 impl Document {
@@ -119,6 +127,10 @@ impl Document {
             byte_len: bytes.len(),
             instance_count,
             originals: HashMap::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved_at: Some(0),
+            trash: WeakDom::new(),
         })
     }
 
@@ -146,9 +158,19 @@ impl Document {
         self.instance_count
     }
 
+    /// Counts the tree as it is now (after inserts and deletes).
+    pub fn instance_count_now(&self) -> usize {
+        count(&self.dom)
+    }
+
+    /// Re-counts after a change to the tree.
+    pub(crate) fn recount(&mut self) {
+        self.instance_count = count(&self.dom);
+    }
+
     /// Whether anything differs from what was opened or last saved.
     pub fn is_dirty(&self) -> bool {
-        !self.originals.is_empty()
+        !self.originals.is_empty() || self.structure_dirty()
     }
 
     /// Whether this script's `Source` differs from the saved one.
@@ -235,6 +257,7 @@ impl Document {
     /// under `name` and in `format`.
     pub fn mark_saved(&mut self, name: &str, format: Format, byte_len: usize) {
         self.originals.clear();
+        self.saved_at = Some(self.undo.len());
         self.name = name.to_string();
         self.format = format;
         self.byte_len = byte_len;

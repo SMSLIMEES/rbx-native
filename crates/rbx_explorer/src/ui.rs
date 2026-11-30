@@ -8,7 +8,7 @@ use std::fmt::Write;
 
 use rbx_dom::{Ref, WeakDom};
 
-use crate::cloud::CloudState;
+use crate::cloud::{CloudState, CloudView, Section, Universe};
 use crate::complete::{Completion, Kind as SuggestionKind};
 use crate::document::{script_kind, Document, Format, Kind, ScriptKind};
 use crate::explorer::{find_folded, path_names, Explorer, Row};
@@ -26,11 +26,11 @@ pub fn esc(text: &str) -> String {
     out
 }
 
-fn icon_sm(path: &str) -> String {
+pub(crate) fn icon_sm(path: &str) -> String {
     svg(path, "i sm")
 }
 
-fn icon_btn(act: &str, path: &str, label: &str, extra: &str) -> String {
+pub(crate) fn icon_btn(act: &str, path: &str, label: &str, extra: &str) -> String {
     format!(
         "<button class=\"icon-btn st{extra}\" data-act=\"{act}\" aria-label=\"{label}\" title=\"{label}\">{}</button>",
         icon(path)
@@ -123,7 +123,13 @@ fn home_cloud_card(cloud: &CloudState) -> String {
         )
     } else if cloud.connected {
         let user = cloud.user_label();
-        let places = plural(cloud.place_count(), "плейс", "плейса", "плейсов");
+        let mut places = plural(cloud.place_count(), "плейс", "плейса", "плейсов");
+        if cloud.accounts.len() > 1 {
+            places = format!(
+                "{} · {places}",
+                plural(cloud.accounts.len(), "аккаунт", "аккаунта", "аккаунтов")
+            );
+        }
         (
             if user.is_empty() {
                 "Мои плейсы в Roblox".to_string()
@@ -150,29 +156,36 @@ fn home_cloud_card(cloud: &CloudState) -> String {
 /// Where API keys are made.
 pub const CREDENTIALS_URL: &str = "https://create.roblox.com/dashboard/credentials";
 
-/// The Roblox account screen: the key setup when no key is stored, the
-/// user's experiences and places when one is.
-pub fn cloud_screen(cloud: &CloudState) -> String {
+/// The Roblox account screen: signing in when no account is stored (or
+/// another is being added), the active account's places when one is.
+pub fn cloud_screen(cloud: &CloudState, view: &CloudView) -> String {
     let mut out = String::from(
         "<section class=\"screen\" data-screen=\"cloud\"><header class=\"top-bar has-sub\">",
     );
+    let adding = view.adding || !cloud.connected;
     out.push_str(&icon_btn(
-        "cloud-back",
+        if view.adding {
+            "cloud-add-cancel"
+        } else {
+            "cloud-back"
+        },
         s::ARROW_BACK,
         "Назад",
         " on-surface",
     ));
-    let subtitle = if cloud.connected {
+    let subtitle = if view.adding {
+        "Новый аккаунт".to_string()
+    } else if cloud.connected {
         cloud.user_label()
     } else {
-        "Open Cloud".to_string()
+        "Вход".to_string()
     };
     let _ = write!(
         out,
         "<div class=\"titles\"><div class=\"title\">Roblox</div><div class=\"subtitle\">{}</div></div>",
         esc(&subtitle)
     );
-    if cloud.connected {
+    if cloud.connected && !adding {
         out.push_str(&icon_btn("cloud-refresh", s::REFRESH, "Обновить", ""));
         out.push_str(&icon_btn("cloud-menu", s::MORE_VERT, "Ещё", ""));
     }
@@ -192,27 +205,78 @@ pub fn cloud_screen(cloud: &CloudState) -> String {
     if !cloud.available {
         let _ = write!(
             out,
-            "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Только в приложении для Android</div><div>Браузер не пускает страницу к серверам Roblox. Установите RBX Explorer на телефон — там можно подключить аккаунт.</div></div>",
+            "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Только в приложении для Android</div><div>Браузер не пускает страницу к серверам Roblox. Установите RBX Explorer на телефон — там можно войти в аккаунт.</div></div>",
             icon(s::CLOUD_OFF)
         );
-    } else if !cloud.connected {
-        out.push_str(&cloud_setup(cloud.busy));
+    } else if adding {
+        out.push_str(&cloud_setup(cloud.busy, view.adding));
     } else {
-        out.push_str(&cloud_places(cloud));
+        out.push_str(&account_bar(cloud));
+        if cloud.is_cookie() {
+            out.push_str(&cookie_places(cloud, view));
+        } else {
+            out.push_str(&cloud_places(cloud));
+        }
     }
     out.push_str("</div></div></section>");
     out
 }
 
-/// Connecting: what key to make and where to paste it.
-fn cloud_setup(busy: bool) -> String {
+/// The active account, tapped to switch or add one.
+fn account_bar(cloud: &CloudState) -> String {
+    let how = if cloud.is_cookie() {
+        "Вход в Roblox".to_string()
+    } else if cloud.key_name.is_empty() {
+        "API-ключ".to_string()
+    } else {
+        format!("API-ключ «{}»", cloud.key_name)
+    };
+    let others = cloud.accounts.len().saturating_sub(1);
+    let sup = if others > 0 {
+        format!(
+            "{how} · ещё {}",
+            plural(others, "аккаунт", "аккаунта", "аккаунтов")
+        )
+    } else {
+        how
+    };
+    let label = cloud.user_label();
+    format!(
+        "<div class=\"list card\"><button class=\"li two st\" data-act=\"cloud-accounts\"><span class=\"lead\">{}</span><span class=\"txt\"><div class=\"head\">{}</div><div class=\"sup\">{}</div></span><span class=\"trail\">{}</span></button></div>",
+        icon(s::ACCOUNT_CIRCLE),
+        esc(if label.is_empty() { "Аккаунт" } else { &label }),
+        esc(&sup),
+        icon(s::SWITCH_ACCOUNT)
+    )
+}
+
+/// Signing in: through roblox.com (or a pasted cookie), or an API key.
+fn cloud_setup(busy: bool, adding: bool) -> String {
     let mut out = String::new();
+    let disabled = if busy { " disabled" } else { "" };
     let _ = write!(
         out,
-        "<div class=\"hero tonal\"><div class=\"art\">{}</div><h2>Подключите Roblox</h2><p>Откройте свои плейсы, правьте скрипты и сохраняйте или публикуйте их обратно — без компьютера.</p></div>",
-        svg(s::CLOUD_FILL, "")
+        "<div class=\"hero tonal\"><div class=\"art\">{}</div><h2>{}</h2><p>Открывайте свои плейсы — приватные, архивные, общие и плейсы групп, — правьте их и публикуйте обратно без компьютера.</p></div>",
+        svg(s::CLOUD_FILL, ""),
+        if adding { "Ещё один аккаунт" } else { "Войдите в Roblox" }
     );
-    out.push_str("<div class=\"section-title\">Как подключить</div><div class=\"card steps\"><ol>");
+    let _ = write!(
+        out,
+        "<div class=\"actions-row\"><button class=\"btn filled large has-icon st\" data-act=\"cloud-login\"{disabled}>{}{}</button></div>",
+        icon(s::LOGIN),
+        if busy { "Вхожу…" } else { "Войти через roblox.com" }
+    );
+    out.push_str("<p class=\"note\">Откроется обычная страница входа Roblox. Пароль вводится на ней и в приложение не попадает: оно берёт только cookie сеанса (.ROBLOSECURITY), шифрует его и хранит на этом телефоне. С этим cookie приложение видит все ваши плейсы и группы. Выйти можно в меню «Ещё», а сбросить все сеансы — в настройках безопасности Roblox.</p>");
+
+    out.push_str("<details class=\"card more\"><summary>Вставить cookie вручную</summary>");
+    out.push_str("<p class=\"note\">Если вход на странице не получается: войдите на roblox.com в браузере компьютера, скопируйте значение cookie <b>.ROBLOSECURITY</b> (инструменты разработчика → Application → Cookies) и вставьте сюда. Никому не передавайте его — это доступ к аккаунту.</p>");
+    let _ = write!(
+        out,
+        "<label class=\"field\"><input id=\"cloud-cookie\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"_|WARNING:-DO-NOT-SHARE-THIS…\"{disabled}><span class=\"lbl\">.ROBLOSECURITY</span></label><div class=\"actions-row\"><button class=\"btn tonal has-icon st\" data-act=\"cloud-connect-cookie\"{disabled}>{}Войти</button></div></details>",
+        icon(s::LOGIN)
+    );
+
+    out.push_str("<details class=\"card more\"><summary>API-ключ Open Cloud</summary><ol>");
     out.push_str("<li>Откройте <b>Creator Dashboard → Open Cloud → API Keys</b> и нажмите <b>Create API Key</b>.</li>");
     out.push_str("<li>В <b>Access Permissions</b> добавьте:<ul><li><b>universe-places</b> → <b>Write</b>, выберите свои игры — это сохранение и публикация;</li><li><b>legacy-asset</b> → <b>Manage</b> — это скачивание плейсов.</li></ul></li>");
     out.push_str(
@@ -221,62 +285,156 @@ fn cloud_setup(busy: bool) -> String {
     out.push_str("</ol>");
     let _ = write!(
         out,
-        "<button class=\"btn text has-icon st\" data-act=\"cloud-dashboard\">{}Открыть Creator Dashboard</button></div>",
+        "<button class=\"btn text has-icon st\" data-act=\"cloud-dashboard\">{}Открыть Creator Dashboard</button>",
         icon(s::OPEN_IN_NEW)
     );
     let _ = write!(
         out,
-        "<label class=\"field\"><input id=\"cloud-key\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Вставьте ключ\"{}><span class=\"lbl\">API-ключ</span></label>",
-        if busy { " disabled" } else { "" }
+        "<label class=\"field\"><input id=\"cloud-key\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Вставьте ключ\"{disabled}><span class=\"lbl\">API-ключ</span></label>"
     );
     let _ = write!(
         out,
-        "<div class=\"actions-row\"><button class=\"btn filled large has-icon st\" data-act=\"cloud-connect\"{}>{}{}</button></div>",
-        if busy { " disabled" } else { "" },
+        "<div class=\"actions-row\"><button class=\"btn tonal has-icon st\" data-act=\"cloud-connect\"{disabled}>{}{}</button></div>",
         icon(s::KEY),
-        if busy { "Проверяю ключ…" } else { "Подключить" }
+        if busy { "Проверяю ключ…" } else { "Подключить ключ" }
     );
-    out.push_str("<p class=\"note\">Ключ хранится только на этом телефоне, в зашифрованном виде, и уходит только на серверы Roblox. Отозвать его можно в Creator Dashboard в любой момент. Вход по логину и паролю приложение не использует.</p>");
+    out.push_str("<p class=\"note\">Ключ видит только игры, выбранные в его разрешениях, зато не даёт доступа к остальному аккаунту. Публикация с ключом умеет «Сохранить» отдельно от «Опубликовать».</p></details>");
     out
 }
 
-/// Connected: the experiences and their places.
-fn cloud_places(cloud: &CloudState) -> String {
-    let mut out = String::new();
-    let mut missing = Vec::new();
-    if !cloud.can_download {
-        missing.push("<b>legacy-asset → Manage</b> (без него плейсы не скачать)");
-    }
-    if !cloud.can_publish {
-        missing.push("<b>universe-places → Write</b> (без него не сохранить и не опубликовать)");
-    }
-    if !missing.is_empty() {
+/// A signed-in account: its places by section, and its groups.
+fn cookie_places(cloud: &CloudState, view: &CloudView) -> String {
+    let mut out = String::from("<div class=\"chip-row cloud-tabs\">");
+    let count = |section: Section| match section {
+        Section::Groups => cloud.groups.len(),
+        _ => cloud.section(section).count(),
+    };
+    for (section, label, path) in [
+        (Section::Own, "Мои", s::PERSON),
+        (Section::Shared, "Общие", s::FOLDER_SHARED),
+        (Section::Archived, "Архив", s::ARCHIVE),
+        (Section::Groups, "Группы", s::GROUPS),
+    ] {
+        let on = view.section == section;
         let _ = write!(
             out,
-            "<div class=\"banner\">{}<span>Ключу не хватает прав: {}. Добавьте их ключу в Creator Dashboard и нажмите «Обновить».</span></div>",
-            icon(s::INFO),
-            missing.join(", ")
+            "<button class=\"chip st{}\" data-act=\"cloud-section\" data-key=\"{}\">{}{label} · {}</button>",
+            if on { " selected" } else { "" },
+            section.key(),
+            icon(if on { s::CHECK } else { path }),
+            count(section)
         );
     }
-    if cloud.universes.is_empty() {
-        let _ = write!(
-            out,
-            "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Игр пока не видно</div><div>Ключ не ограничен конкретными играми, или у вас их нет. Выберите игры в разрешении <b>universe-places</b> ключа — или добавьте плейс по его ID.</div><button class=\"btn tonal has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>",
-            icon(s::ROCKET_LAUNCH),
-            icon(s::ADD)
-        );
-        return out;
-    }
-    for universe in &cloud.universes {
-        let _ = write!(
-            out,
-            "<div class=\"section-title\">{}</div><div class=\"list card\">",
-            esc(if universe.name.is_empty() {
-                &universe.id
+    out.push_str("</div>");
+    match view.section {
+        Section::Groups => match view
+            .group
+            .as_ref()
+            .and_then(|id| cloud.groups.iter().find(|group| &group.id == id))
+        {
+            Some(group) => {
+                let _ = write!(
+                    out,
+                    "<div class=\"group-head\"><button class=\"btn text has-icon st\" data-act=\"cloud-group-back\">{}Группы</button><span>{}</span></div>",
+                    icon(s::ARROW_BACK),
+                    esc(&group.name)
+                );
+                if !group.loaded {
+                    out.push_str("<div class=\"empty\"><div>Загружаю игры группы…</div></div>");
+                } else if group.universes.is_empty() {
+                    let _ = write!(
+                        out,
+                        "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">В группе нет игр</div></div>",
+                        icon(s::GROUPS)
+                    );
+                } else {
+                    out.push_str(&universe_cards(group.universes.iter()));
+                }
+            }
+            None => {
+                if cloud.groups.is_empty() {
+                    let _ = write!(
+                        out,
+                        "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Групп нет</div><div>Здесь появляются группы, где вам можно редактировать игры.</div></div>",
+                        icon(s::GROUPS)
+                    );
+                } else {
+                    out.push_str("<div class=\"list card\">");
+                    for group in &cloud.groups {
+                        let sup = if group.loaded {
+                            plural(group.universes.len(), "игра", "игры", "игр")
+                        } else {
+                            format!("ID {}", group.id)
+                        };
+                        let _ = write!(
+                            out,
+                            "<button class=\"li two st\" data-act=\"cloud-group\" data-key=\"{}\"><span class=\"lead\">{}</span><span class=\"txt\"><div class=\"head\">{}</div><div class=\"sup\">{}</div></span><span class=\"trail\">{}</span></button>",
+                            esc(&group.id),
+                            icon(s::GROUPS),
+                            esc(&group.name),
+                            esc(&sup),
+                            icon(s::CHEVRON_RIGHT)
+                        );
+                    }
+                    out.push_str("</div>");
+                }
+            }
+        },
+        section => {
+            let list: Vec<&Universe> = cloud.section(section).collect();
+            if list.is_empty() {
+                let (title, text) = match section {
+                    Section::Shared => (
+                        "Общих игр нет",
+                        "Здесь игры, в которые вас добавили редактором (Team Create).",
+                    ),
+                    Section::Archived => ("Архив пуст", "Здесь игры, убранные в архив."),
+                    _ => (
+                        "Игр пока нет",
+                        "Создайте игру в Roblox Studio — она появится здесь.",
+                    ),
+                };
+                let _ = write!(
+                    out,
+                    "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">{title}</div><div>{text}</div></div>",
+                    icon(s::ROCKET_LAUNCH)
+                );
             } else {
-                &universe.name
-            })
-        );
+                out.push_str(&universe_cards(list.into_iter()));
+            }
+        }
+    }
+    let _ = write!(
+        out,
+        "<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Открыть плейс по ID</button></div>",
+        icon(s::ADD)
+    );
+    out
+}
+
+/// One card per experience, a row per place.
+fn universe_cards<'a>(universes: impl Iterator<Item = &'a Universe>) -> String {
+    let mut out = String::new();
+    for universe in universes {
+        let title = if universe.name.is_empty() {
+            &universe.id
+        } else {
+            &universe.name
+        };
+        if universe.creator.is_empty() {
+            let _ = write!(
+                out,
+                "<div class=\"section-title\">{}</div><div class=\"list card\">",
+                esc(title)
+            );
+        } else {
+            let _ = write!(
+                out,
+                "<div class=\"section-title\">{} <span class=\"muted\">· {}</span></div><div class=\"list card\">",
+                esc(title),
+                esc(&universe.creator)
+            );
+        }
         if universe.places.is_empty() {
             out.push_str("<div class=\"li\"><span class=\"txt\"><div class=\"sup\">Плейсы не найдены</div></span></div>");
         }
@@ -299,6 +457,37 @@ fn cloud_places(cloud: &CloudState) -> String {
         }
         out.push_str("</div>");
     }
+    out
+}
+
+/// An API key's experiences and their places.
+fn cloud_places(cloud: &CloudState) -> String {
+    let mut out = String::new();
+    let mut missing = Vec::new();
+    if !cloud.can_download {
+        missing.push("<b>legacy-asset → Manage</b> (без него плейсы не скачать)");
+    }
+    if !cloud.can_publish {
+        missing.push("<b>universe-places → Write</b> (без него не сохранить и не опубликовать)");
+    }
+    if !missing.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"banner\">{}<span>Ключу не хватает прав: {}. Добавьте их ключу в Creator Dashboard и нажмите «Обновить».</span></div>",
+            icon(s::INFO),
+            missing.join(", ")
+        );
+    }
+    if cloud.universes.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Игр пока не видно</div><div>Ключ не ограничен конкретными играми, или у вас их нет. Выберите игры в разрешении <b>universe-places</b> ключа — или добавьте плейс по его ID. Чтобы видеть все игры, архив, общие и групповые, войдите через roblox.com («Ещё» → «Добавить аккаунт»).</div><button class=\"btn tonal has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>",
+            icon(s::ROCKET_LAUNCH),
+            icon(s::ADD)
+        );
+        return out;
+    }
+    out.push_str(&universe_cards(cloud.universes.iter()));
     let _ = write!(
         out,
         "<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>",
@@ -358,6 +547,14 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
         "<div class=\"titles\" id=\"doc-titles\">{}</div>",
         doc_titles(document)
     );
+    let _ = write!(
+        out,
+        "<button class=\"icon-btn st\" id=\"doc-undo\" data-act=\"doc-undo\" aria-label=\"Отменить\" title=\"Отменить\"{}>{}</button><button class=\"icon-btn st\" id=\"doc-redo\" data-act=\"doc-redo\" aria-label=\"Повторить\" title=\"Повторить\"{}>{}</button>",
+        if document.can_undo() { "" } else { " disabled" },
+        icon(s::UNDO),
+        if document.can_redo() { "" } else { " hidden" },
+        icon(s::REDO)
+    );
     out.push_str(&icon_btn("save", s::SAVE, "Сохранить", ""));
     out.push_str(&icon_btn("doc-menu", s::MORE_VERT, "Ещё", ""));
     out.push_str("</header><div class=\"toolbar\" id=\"toolbar\">");
@@ -379,9 +576,16 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
     );
     out.push_str("<div class=\"chip-row\" id=\"chips\"></div></div>");
     match tab {
-        Tab::Tree => out.push_str(
-            "<div class=\"tree\" id=\"tree\"><div class=\"spacer\" id=\"spacer\"></div></div>",
-        ),
+        Tab::Tree => {
+            out.push_str(
+                "<div class=\"tree\" id=\"tree\"><div class=\"spacer\" id=\"spacer\"></div></div>",
+            );
+            let _ = write!(
+                out,
+                "<button class=\"fab doc-fab st\" data-act=\"doc-insert\" aria-label=\"Вставить объект\" title=\"Вставить объект\">{}</button>",
+                icon(s::ADD)
+            );
+        }
         Tab::Scripts => out.push_str("<div class=\"scroll\" id=\"slist\"></div>"),
     }
     let (tree_active, scripts_active) = match tab {
@@ -647,7 +851,8 @@ pub fn filter_scripts(
 }
 
 /// The Properties bottom sheet of `referent`.
-pub fn sheet(document: &Document, referent: Ref) -> String {
+/// `clipboard` names what a paste would add, if anything is copied.
+pub fn sheet(document: &Document, referent: Ref, clipboard: Option<&str>) -> String {
     let dom: &WeakDom = document.dom();
     let Some(instance) = dom.get(referent) else {
         return String::new();
@@ -709,6 +914,10 @@ pub fn sheet(document: &Document, referent: Ref) -> String {
             )
         );
     }
+    out.push_str(&crate::edit_ui::sheet_actions(
+        document, referent, clipboard,
+    ));
+    let r = referent.value();
     for group in props::sheet(dom, referent) {
         let _ = write!(
             out,
@@ -716,56 +925,84 @@ pub fn sheet(document: &Document, referent: Ref) -> String {
             esc(&group.title)
         );
         for property in group.properties {
-            let _ = write!(
-                out,
-                "<div class=\"prop\"><span class=\"k\">{}</span>",
-                esc(&property.name)
-            );
-            match property.value {
-                Value::Text(text) => {
-                    let _ = write!(out, "<span class=\"v\">{}</span>", esc(&text));
-                }
-                Value::Mono(text) => {
-                    let _ = write!(out, "<span class=\"v mono\">{}</span>", esc(&text));
-                }
-                Value::Bool(on) => {
-                    let _ = write!(
-                        out,
-                        "<span class=\"v\"><span class=\"bool{}\">{}{}</span></span>",
-                        if on { " on" } else { "" },
-                        icon(if on { s::CHECK } else { s::CLOSE }),
-                        on
-                    );
-                }
-                Value::Color(rgb, text) => {
-                    let _ = write!(
-                        out,
-                        "<span class=\"v\"><span class=\"sw\" style=\"background:rgb({},{},{})\"></span>{}</span>",
-                        rgb[0],
-                        rgb[1],
-                        rgb[2],
-                        esc(&text)
-                    );
-                }
-                Value::Ref(target, text) => match target {
-                    Some(target) => {
-                        let _ = write!(
-                            out,
-                            "<span class=\"v\"><button class=\"btn text st\" style=\"height:28px;padding:0 8px;margin:-4px -8px\" data-act=\"info\" data-ref=\"{}\">{}</button></span>",
-                            target.value(),
-                            esc(&text)
-                        );
-                    }
-                    None => {
-                        let _ = write!(out, "<span class=\"v\">{}</span>", esc(&text));
-                    }
-                },
-            }
-            out.push_str("</div>");
+            out.push_str(&property_row(r, &property, "prop"));
         }
         out.push_str("</div></div>");
     }
+    out.push_str(&crate::edit_ui::attributes_group(dom, referent));
+    out.push_str(&crate::edit_ui::tags_group(dom, referent));
     out.push_str("</div></div>");
+    out
+}
+
+/// One row of the sheet; tapping it edits the property when it can be.
+pub(crate) fn property_row(referent: u32, property: &props::Property, act: &str) -> String {
+    let mut out = String::new();
+    let editable = property.edit != props::Edit::None;
+    let class = format!(
+        "prop{}{}",
+        if editable { " ed st" } else { "" },
+        if property.stored { "" } else { " def" }
+    );
+    if editable {
+        let act = if property.edit == props::Edit::Bool {
+            format!("{act}-bool")
+        } else {
+            act.to_string()
+        };
+        let _ = write!(
+            out,
+            "<div class=\"{class}\" data-act=\"{act}\" data-ref=\"{referent}\" data-key=\"{}\">",
+            esc(&property.key)
+        );
+    } else {
+        let _ = write!(out, "<div class=\"{class}\">");
+    }
+    let _ = write!(out, "<span class=\"k\">{}</span>", esc(&property.name));
+    match &property.value {
+        Value::Text(text) => {
+            let _ = write!(out, "<span class=\"v\">{}</span>", esc(text));
+        }
+        Value::Mono(text) => {
+            let _ = write!(out, "<span class=\"v mono\">{}</span>", esc(text));
+        }
+        Value::Bool(on) => {
+            let _ = write!(
+                out,
+                "<span class=\"v\"><span class=\"bool{}\">{}{}</span></span>",
+                if *on { " on" } else { "" },
+                icon(if *on { s::CHECK } else { s::CLOSE }),
+                on
+            );
+        }
+        Value::Color(rgb, text) => {
+            let _ = write!(
+                out,
+                "<span class=\"v\"><span class=\"sw\" style=\"background:rgb({},{},{})\"></span>{}</span>",
+                rgb[0],
+                rgb[1],
+                rgb[2],
+                esc(text)
+            );
+        }
+        Value::Ref(target, text) => match target {
+            Some(target) => {
+                let _ = write!(
+                    out,
+                    "<span class=\"v\"><button class=\"btn text st\" style=\"height:28px;padding:0 8px;margin:-4px -8px\" data-act=\"info\" data-ref=\"{}\">{}</button></span>",
+                    target.value(),
+                    esc(text)
+                );
+            }
+            None => {
+                let _ = write!(out, "<span class=\"v\">{}</span>", esc(text));
+            }
+        },
+    }
+    if editable && property.edit != props::Edit::Bool {
+        out.push_str(&icon_sm(s::EDIT));
+    }
+    out.push_str("</div>");
     out
 }
 
@@ -864,6 +1101,7 @@ pub fn suggestions(completion: &Completion, selected: usize) -> String {
             SuggestionKind::Event => (s::K_EVENT, "ev"),
             SuggestionKind::Class => (s::K_CLASS, "cls"),
             SuggestionKind::Enum => (s::K_ENUM, "enum"),
+            SuggestionKind::Object => (crate::icons::class_icon(&item.detail).0, "obj"),
         };
         let label = &item.label;
         let matched = prefix_length > 0
@@ -1023,11 +1261,13 @@ mod tests {
     fn cloud_screens_render() {
         let browser = CloudState::default();
         assert!(home(&[], s::CONTRAST, &browser).contains("Доступно в приложении для Android"));
-        assert!(cloud_screen(&browser).contains("Только в приложении для Android"));
+        let view = CloudView::default();
+        assert!(cloud_screen(&browser, &view).contains("Только в приложении для Android"));
 
         let setup = CloudState::parse(r#"{"available":true}"#);
-        let html = cloud_screen(&setup);
+        let html = cloud_screen(&setup, &view);
         assert!(html.contains("id=\"cloud-key\"") && html.contains("data-act=\"cloud-connect\""));
+        assert!(html.contains("cloud-login") && html.contains("id=\"cloud-cookie\""));
         assert!(!html.contains("cloud-refresh"));
 
         let connected = CloudState::parse(
@@ -1035,13 +1275,50 @@ mod tests {
                 "user":{"id":"1","name":"me","displayName":"Me <3"},
                 "universes":[{"id":"10","name":"Obby & Co","places":[{"id":"20","name":"Lobby","root":true}]}]}"#,
         );
-        let html = cloud_screen(&connected);
+        let html = cloud_screen(&connected, &view);
         assert!(html.contains("data-u=\"10\" data-p=\"20\""));
+        assert!(html.contains("cloud-accounts"));
         assert!(html.contains("Obby &amp; Co") && html.contains("Me &lt;3 (@me)"));
         assert!(html.contains("Стартовый плейс · ID 20"));
         // The key cannot publish: say which permission is missing.
         assert!(html.contains("universe-places → Write"));
         assert!(home(&[], s::CONTRAST, &connected).contains("Аккаунт подключён · 1 плейс"));
+        // Adding another account shows the sign-in again.
+        let adding = CloudView {
+            adding: true,
+            ..CloudView::default()
+        };
+        assert!(cloud_screen(&connected, &adding).contains("Ещё один аккаунт"));
+
+        let cookie = CloudState::parse(
+            r#"{"available":true,"connected":true,"kind":"cookie",
+                "accounts":[{"id":"a","kind":"cookie","label":"@me","active":true},{"id":"b","kind":"key","label":"@alt"}],
+                "user":{"id":"1","name":"me"},
+                "universes":[{"id":"1","name":"Mine","section":"own","places":[{"id":"11","root":true}]},
+                             {"id":"2","name":"Theirs","section":"shared","creator":"Friend","places":[{"id":"22"}]}],
+                "groups":[{"id":"9","name":"Studio","loaded":true,"universes":[{"id":"4","name":"Group game","places":[{"id":"44"}]}]}]}"#,
+        );
+        let html = cloud_screen(&cookie, &view);
+        assert!(html.contains("Mine") && !html.contains("Theirs"));
+        assert!(html.contains("Общие · 1") && html.contains("Группы · 1"));
+        assert!(html.contains("ещё 1 аккаунт"));
+        let shared = CloudView {
+            section: Section::Shared,
+            ..CloudView::default()
+        };
+        let html = cloud_screen(&cookie, &shared);
+        assert!(html.contains("Theirs") && html.contains("Friend"));
+        let groups = CloudView {
+            section: Section::Groups,
+            ..CloudView::default()
+        };
+        assert!(cloud_screen(&cookie, &groups).contains("data-act=\"cloud-group\" data-key=\"9\""));
+        let group = CloudView {
+            section: Section::Groups,
+            group: Some("9".into()),
+            ..CloudView::default()
+        };
+        assert!(cloud_screen(&cookie, &group).contains("data-u=\"4\" data-p=\"44\""));
     }
 
     #[test]
@@ -1057,7 +1334,11 @@ mod tests {
         let list = script_list(&document, &scripts, "");
         assert!(list.contains("open-script"));
         let first = scripts[0];
-        assert!(sheet(&document, first).contains("Открыть скрипт"));
+        let html = sheet(&document, first, Some("«Part»"));
+        assert!(html.contains("Открыть скрипт"));
+        assert!(html.contains("data-act=\"paste\"") && html.contains("data-act=\"del\""));
+        assert!(html.contains("attr-add") && html.contains("tag-add"));
+        assert!(html.contains("data-act=\"prop\" data-ref"));
         assert!(editor_screen(&document, first).contains("id=\"ta\""));
         let text = document.source(first).unwrap();
         let starts = crate::textops::line_starts(&text);

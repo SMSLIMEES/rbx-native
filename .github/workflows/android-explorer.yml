@@ -92,6 +92,12 @@ jobs:
       - name: Build the explorer for the browser
         run: ./scripts/build-explorer.sh
 
+      # Each build's versionCode is above the last one's, so Android takes it
+      # as an update. Offset to stay above every earlier build (they were
+      # all versionCode 1). Expressions have no arithmetic: the shell adds.
+      - name: Number the build
+        run: echo "VERSION_CODE=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_ENV"
+
       - name: Assemble the APK
         working-directory: packaging/android-explorer
         run: |
@@ -120,23 +126,35 @@ jobs:
             echo "::error title=Gradle::$line"
           done
 
-      # An unsigned release APK will not install. Sign it with a throwaway key (valid for decades, but
-      # a different key each run, so a new build replaces the old one after an
-      # uninstall): an APK that installs is worth more than a stable identity.
+      # An unsigned release APK will not install, and Android installs an
+      # update only when it is signed with the same key as the installed
+      # app. So every build is signed with the one key kept in the repo,
+      # `packaging/android-explorer/signing/rbx-explorer.p12` (password
+      # `rbxexplorer`), unless the repo has its own in the secrets
+      # EXPLORER_KEYSTORE_B64 / EXPLORER_KEYSTORE_PASSWORD.
       - name: Sign the release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.EXPLORER_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.EXPLORER_KEYSTORE_PASSWORD }}
         run: |
-          keystore="$RUNNER_TEMP/rbx-explorer.jks"
-          keytool -genkeypair -keystore "$keystore" -storepass rbxexplorer \
-            -keypass rbxexplorer -alias rbxexplorer -keyalg RSA -keysize 2048 \
-            -validity 10000 -dname "CN=RBX Explorer CI"
+          keystore=packaging/android-explorer/signing/rbx-explorer.p12
+          password=rbxexplorer
+          if [ -n "$KEYSTORE_B64" ]; then
+            keystore="$RUNNER_TEMP/secret.p12"
+            echo "$KEYSTORE_B64" | base64 -d > "$keystore"
+            password="$KEYSTORE_PASSWORD"
+          fi
           unsigned=$(ls packaging/android-explorer/app/build/outputs/apk/release/*-unsigned.apk)
           signed="packaging/android-explorer/app/build/outputs/apk/release/rbx-explorer-ci-release.apk"
           # `setup-android` puts build-tools on PATH, but not every image does.
           signer=$(command -v apksigner || \
             ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
-          "$signer" sign --ks "$keystore" --ks-pass pass:rbxexplorer \
-            --key-pass pass:rbxexplorer --out "$signed" "$unsigned"
+          "$signer" sign --ks "$keystore" --ks-type PKCS12 --ks-pass "pass:$password" \
+            --out "$signed" "$unsigned"
           rm "$unsigned"
+          "$signer" verify --print-certs "$signed" | head -n 3
+          aapt=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -n 1)
+          "$aapt" dump badging "$signed" | head -n 1
 
       # An APK that installs but cannot start the page is the failure mode
       # this catches: the wasm bundle and the page have to be inside it, and
@@ -185,4 +203,4 @@ jobs:
           gh release create explorer-latest "$apk" \
             --prerelease --target "$TARGET" \
             --title "RBX Explorer — последняя сборка" \
-            --notes "Сборка из ${TARGET:0:7}. Откройте эту страницу на телефоне, нажмите RBX-Explorer.apk и установите (Android попросит разрешить установку из браузера). Перед установкой новой сборки удалите старую: каждая подписана своим ключом."
+            --notes "Версия 0.2.$VERSION_CODE из ${TARGET:0:7}. Откройте эту страницу на телефоне, нажмите RBX-Explorer.apk и установите (Android попросит разрешить установку из браузера). Новая сборка ставится поверх старой как обновление, файлы и вход сохраняются. Только если стоит версия 0.1 (сборки до 30.11.2026), её нужно один раз удалить: те были подписаны другим ключом."

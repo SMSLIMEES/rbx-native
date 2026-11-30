@@ -13,6 +13,14 @@
 //!                    "places": [ { "id": "20", "name": "Lobby", "root": true } ] } ] }
 //! ```
 //!
+//! With several accounts, `accounts` lists them all (`[{ "id", "kind",
+//! "label", "active" }]`) and the rest describes the active one. `kind` is
+//! `"key"` (an Open Cloud API key) or `"cookie"` (signed in to Roblox);
+//! a cookie account also sorts its universes into `section`s (`"own"`,
+//! `"shared"`, `"archived"`) and lists the user's `groups`
+//! (`[{ "id", "name", "loaded", "universes": [...] }]`), whose universes
+//! the host fetches when the user opens the group.
+//!
 //! Ids stay strings: they are 64-bit and the page's numbers are doubles.
 
 use serde_json::Value;
@@ -37,6 +45,59 @@ pub struct CloudState {
     pub can_publish: bool,
     pub user: Option<CloudUser>,
     pub universes: Vec<Universe>,
+    /// Every account on the phone; the active one is described above.
+    pub accounts: Vec<Account>,
+    /// How the active account signs in: `"key"` or `"cookie"`.
+    pub kind: String,
+    /// Groups whose places the user may edit (cookie accounts).
+    pub groups: Vec<Group>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Account {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    /// Whether `universes` has been fetched.
+    pub loaded: bool,
+    pub universes: Vec<Universe>,
+}
+
+/// Which list of a cookie account's places shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    Own,
+    Shared,
+    Archived,
+    Groups,
+}
+
+impl Section {
+    pub fn key(self) -> &'static str {
+        match self {
+            Section::Own => "own",
+            Section::Shared => "shared",
+            Section::Archived => "archived",
+            Section::Groups => "groups",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Section {
+        match key {
+            "shared" => Section::Shared,
+            "archived" => Section::Archived,
+            "groups" => Section::Groups,
+            _ => Section::Own,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,6 +113,10 @@ pub struct Universe {
     pub id: String,
     pub name: String,
     pub places: Vec<CloudPlace>,
+    /// `"own"`, `"shared"`, `"archived"`, or empty (an API key's list).
+    pub section: String,
+    /// Who made it, when that is not the user (shared games).
+    pub creator: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,12 +127,25 @@ pub struct CloudPlace {
     pub root: bool,
 }
 
+/// What the account screen shows, beyond the host's state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudView {
+    pub section: Section,
+    /// The group whose places are open, in [`Section::Groups`].
+    pub group: Option<String>,
+    /// Adding another account: the sign-in screen, though one is connected.
+    pub adding: bool,
+}
+
 /// Where an open document lives on Roblox, so "save" can go back there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudTarget {
     pub universe: String,
     pub place: String,
     pub name: String,
+    /// Uploads with a sign-in (not a key) always publish: Roblox's
+    /// upload for those has no separate "saved" version.
+    pub publish_only: bool,
 }
 
 /// An id that may arrive as a JSON string or number.
@@ -106,31 +184,34 @@ impl CloudState {
                 name: text(user, "name"),
                 display_name: text(user, "displayName"),
             });
-        let universes = root
-            .get("universes")
+        let universes = parse_universes(root.get("universes"));
+        let accounts = root
+            .get("accounts")
             .and_then(Value::as_array)
             .map(|list| {
                 list.iter()
-                    .map(|universe| Universe {
-                        id: universe.get("id").map(id).unwrap_or_default(),
-                        name: text(universe, "name"),
-                        places: universe
-                            .get("places")
-                            .and_then(Value::as_array)
-                            .map(|places| {
-                                places
-                                    .iter()
-                                    .map(|place| CloudPlace {
-                                        id: place.get("id").map(id).unwrap_or_default(),
-                                        name: text(place, "name"),
-                                        root: flag(place, "root"),
-                                    })
-                                    .filter(|place| !place.id.is_empty())
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                    .map(|account| Account {
+                        id: account.get("id").map(id).unwrap_or_default(),
+                        kind: text(account, "kind"),
+                        label: text(account, "label"),
+                        active: flag(account, "active"),
                     })
-                    .filter(|universe| !universe.id.is_empty())
+                    .filter(|account| !account.id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let groups = root
+            .get("groups")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .map(|group| Group {
+                        id: group.get("id").map(id).unwrap_or_default(),
+                        name: text(group, "name"),
+                        loaded: flag(group, "loaded"),
+                        universes: parse_universes(group.get("universes")),
+                    })
+                    .filter(|group| !group.id.is_empty())
                     .collect()
             })
             .unwrap_or_default();
@@ -144,9 +225,66 @@ impl CloudState {
             can_publish: flag(&root, "canPublish"),
             user,
             universes,
+            accounts,
+            kind: text(&root, "kind"),
+            groups,
         }
     }
 
+    /// Whether the active account is signed in to Roblox (not a key).
+    pub fn is_cookie(&self) -> bool {
+        self.kind == "cookie"
+    }
+
+    /// The universes of one section.
+    pub fn section(&self, section: Section) -> impl Iterator<Item = &Universe> {
+        self.universes
+            .iter()
+            .filter(move |universe| universe.section == section.key())
+    }
+
+    /// The universe `id`, wherever it is listed (groups included).
+    pub fn universe(&self, universe_id: &str) -> Option<&Universe> {
+        self.universes
+            .iter()
+            .chain(self.groups.iter().flat_map(|group| &group.universes))
+            .find(|universe| universe.id == universe_id)
+    }
+}
+
+fn parse_universes(value: Option<&Value>) -> Vec<Universe> {
+    value
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|universe| Universe {
+                    id: universe.get("id").map(id).unwrap_or_default(),
+                    name: text(universe, "name"),
+                    section: text(universe, "section"),
+                    creator: text(universe, "creator"),
+                    places: universe
+                        .get("places")
+                        .and_then(Value::as_array)
+                        .map(|places| {
+                            places
+                                .iter()
+                                .map(|place| CloudPlace {
+                                    id: place.get("id").map(id).unwrap_or_default(),
+                                    name: text(place, "name"),
+                                    root: flag(place, "root"),
+                                })
+                                .filter(|place| !place.id.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .filter(|universe| !universe.id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl CloudState {
     /// How many places the list shows.
     pub fn place_count(&self) -> usize {
         self.universes
@@ -169,10 +307,7 @@ impl CloudState {
 
     /// The place `place_id` in `universe_id`, if listed.
     pub fn place(&self, universe_id: &str, place_id: &str) -> Option<(&Universe, &CloudPlace)> {
-        let universe = self
-            .universes
-            .iter()
-            .find(|universe| universe.id == universe_id)?;
+        let universe = self.universe(universe_id)?;
         let place = universe.places.iter().find(|place| place.id == place_id)?;
         Some((universe, place))
     }
@@ -245,6 +380,33 @@ mod tests {
             ("Game", "Arena", false)
         );
         assert!(state.place("10", "99").is_none());
+    }
+
+    #[test]
+    fn accounts_sections_and_groups() {
+        let state = CloudState::parse(
+            r#"{"available":true,"connected":true,"kind":"cookie",
+                "accounts":[{"id":"a","kind":"cookie","label":"@one","active":true},
+                            {"id":"b","kind":"key","label":"@two"}],
+                "universes":[{"id":"1","name":"Mine","section":"own","places":[{"id":"11","root":true}]},
+                             {"id":"2","name":"Theirs","section":"shared","creator":"Friend","places":[]},
+                             {"id":"3","name":"Old","section":"archived","places":[]}],
+                "groups":[{"id":"9","name":"Studio","loaded":true,
+                           "universes":[{"id":"4","name":"Group game","places":[{"id":"44"}]}]},
+                          {"id":"8","name":"Other"}]}"#,
+        );
+        assert!(state.is_cookie());
+        assert_eq!(state.accounts.len(), 2);
+        assert!(state.accounts[0].active && !state.accounts[1].active);
+        assert_eq!(state.section(Section::Own).count(), 1);
+        assert_eq!(
+            state.section(Section::Shared).next().unwrap().creator,
+            "Friend"
+        );
+        assert_eq!(state.section(Section::Archived).count(), 1);
+        assert!(state.groups[0].loaded && !state.groups[1].loaded);
+        assert_eq!(state.place("4", "44").unwrap().0.name, "Group game");
+        assert_eq!(Section::from_key("groups"), Section::Groups);
     }
 
     #[test]

@@ -46,10 +46,12 @@ import java.util.concurrent.Executors
  *    Framework;
  *  - keeps the recent-file list, tints the system bars to the page's theme,
  *    and turns the back gesture into the page's own back;
- *  - talks to Roblox for the account screen ([RobloxCloud]): checks the
- *    user's Open Cloud API key, lists their games and places, downloads a
- *    place and saves or publishes it back. The key stays here, encrypted
- *    ([KeyVault]); the page only sees a summary (`cloudState`).
+ *  - talks to Roblox for the account screen ([RobloxCloud]): signs in
+ *    (an Open Cloud API key, or roblox.com's own sign-in in [LoginActivity]),
+ *    lists the user's games — their own, shared, archived and their
+ *    groups' — downloads a place and saves or publishes it back. Several
+ *    accounts can be kept; their keys and sessions stay here, encrypted
+ *    ([Accounts]); the page only sees a summary (`cloudState`).
  *
  * The bridge the page sees as `window.Android` is [Bridge]; the page's side
  * of the contract is `crates/rbx_explorer/web/index.html`.
@@ -156,6 +158,10 @@ class MainActivity : Activity() {
         when (requestCode) {
             REQUEST_OPEN -> {
                 if (resultCode == RESULT_OK && uri != null) openUri(uri, persist = true)
+            }
+            REQUEST_LOGIN -> {
+                val cookie = data?.getStringExtra(LoginActivity.EXTRA_COOKIE)
+                if (resultCode == RESULT_OK && !cookie.isNullOrEmpty()) cloudConnect(Accounts.KIND_COOKIE, cookie)
             }
             REQUEST_CREATE -> {
                 val bytes = saveBytes
@@ -363,15 +369,10 @@ class MainActivity : Activity() {
         js("rbxRecentsChanged()")
     }
 
-    // ---- the Roblox account ----------------------------------------------
+    // ---- the Roblox accounts ---------------------------------------------
 
-    private val vault by lazy { KeyVault(this) }
-    private val cloudPrefs by lazy { getSharedPreferences("roblox", MODE_PRIVATE) }
-
-    /** The stored API key, decrypted once. */
-    @Volatile
-    private var apiKey: String? = null
-    private var apiKeyLoaded = false
+    /** Every account; touched only under `synchronized(accounts)`. */
+    private val accounts by lazy { Accounts(this) }
 
     @Volatile
     private var cloudBusy = false
@@ -379,26 +380,28 @@ class MainActivity : Activity() {
     @Volatile
     private var cloudError = ""
 
-    @Synchronized
-    private fun storedKey(): String? {
-        if (!apiKeyLoaded) {
-            apiKey = vault.load()
-            apiKeyLoaded = true
-        }
-        return apiKey
-    }
+    private fun active(): Accounts.Account? = synchronized(accounts) { accounts.active() }
 
-    /** The page's view of the account; see `crates/rbx_explorer/src/cloud.rs`. */
-    private fun cloudState(): String {
-        val connected = storedKey() != null
-        val summary = if (connected) {
-            runCatching { JSONObject(cloudPrefs.getString("summary", "{}") ?: "{}") }.getOrDefault(JSONObject())
-        } else {
-            JSONObject()
+    /** The page's view of the accounts; see `crates/rbx_explorer/src/cloud.rs`. */
+    private fun cloudState(): String = synchronized(accounts) {
+        val all = accounts.all()
+        val current = accounts.active()
+        val list = JSONArray()
+        for (account in all) {
+            list.put(
+                JSONObject()
+                    .put("id", account.id)
+                    .put("kind", account.kind)
+                    .put("label", account.label())
+                    .put("active", account.id == current?.id),
+            )
         }
-        return summary
+        val summary = current?.let { JSONObject(it.summary.toString()) } ?: JSONObject()
+        summary
             .put("available", true)
-            .put("connected", connected)
+            .put("connected", current != null)
+            .put("kind", current?.kind ?: "")
+            .put("accounts", list)
             .put("busy", cloudBusy)
             .put("error", cloudError)
             .toString()
@@ -406,28 +409,29 @@ class MainActivity : Activity() {
 
     private fun cloudChanged() = js("rbxCloudChanged()")
 
-    /** Universes the user added by place id, beyond what the key lists. */
-    private fun extraUniverses(): List<String> {
-        val list = runCatching { JSONArray(cloudPrefs.getString("extra", "[]")) }.getOrDefault(JSONArray())
-        return (0 until list.length()).map { list.optString(it) }.filter { it.isNotEmpty() }
+    private fun universeJson(universe: RobloxCloud.Universe, section: String = "", creator: String = ""): JSONObject {
+        val places = JSONArray()
+        for (place in universe.places) {
+            places.put(JSONObject().put("id", place.id).put("name", place.name).put("root", place.root))
+        }
+        return JSONObject()
+            .put("id", universe.id)
+            .put("name", universe.name)
+            .put("places", places)
+            .put("section", section)
+            .put("creator", creator)
     }
 
-    /** Asks Roblox what [key] may do and what it can see; blocking. */
-    private fun summarize(key: String): JSONObject {
+    /** Asks Roblox what API key [key] may do and what it can see; blocking. */
+    private fun summarizeKey(key: String, extra: List<String>): JSONObject {
         val cloud = RobloxCloud(key)
         val info = cloud.introspect()
         val user = cloud.user(info.userId)
         val ids = LinkedHashSet(info.universes)
-        ids += extraUniverses()
+        ids += extra
         if (info.allUniverses && info.universes.isEmpty()) ids += cloud.publicGames(info.userId)
         val universes = JSONArray()
-        for (universe in cloud.universes(ids.toList())) {
-            val places = JSONArray()
-            for (place in universe.places) {
-                places.put(JSONObject().put("id", place.id).put("name", place.name).put("root", place.root))
-            }
-            universes.put(JSONObject().put("id", universe.id).put("name", universe.name).put("places", places))
-        }
+        for (universe in cloud.universes(ids.toList())) universes.put(universeJson(universe))
         return JSONObject()
             .put("keyName", info.name)
             .put("canDownload", info.canDownload)
@@ -438,6 +442,74 @@ class MainActivity : Activity() {
             )
             .put("universes", universes)
     }
+
+    /**
+     * The places of each found game, fetched a few at a time (one request
+     * per game), in the games' order.
+     */
+    private fun withPlaces(cloud: RobloxCloud, found: List<RobloxCloud.Found>): List<RobloxCloud.Universe> {
+        if (found.isEmpty()) return emptyList()
+        val pool = Executors.newFixedThreadPool(minOf(6, found.size))
+        try {
+            val futures = found.map { game ->
+                pool.submit<RobloxCloud.Universe> {
+                    RobloxCloud.Universe(game.id, game.name, runCatching { cloud.placesOf(game) }.getOrDefault(emptyList()))
+                }
+            }
+            return futures.map { it.get() }
+        } finally {
+            pool.shutdown()
+        }
+    }
+
+    /** Games by creator, falling back to the older develop API. */
+    private fun games(cloud: RobloxCloud, type: String, id: String, archived: Boolean): List<RobloxCloud.Found> =
+        runCatching { cloud.search(type, id, archived) }.getOrElse { error ->
+            val owner = when (type) {
+                "User" -> "user"
+                "Group" -> "groups/$id"
+                else -> throw error
+            }
+            cloud.legacyUniverses(owner, archived)
+        }
+
+    /** Everything a signed-in session can see; blocking. */
+    private fun summarizeCookie(cookie: String, extra: List<String>): JSONObject {
+        val cloud = RobloxCloud(cookie, cookie = true)
+        val user = cloud.authenticated()
+        val seen = HashSet<String>()
+        val universes = JSONArray()
+        fun add(found: List<RobloxCloud.Found>, section: String, showCreator: Boolean) {
+            val fresh = found.filter { seen.add(it.id) }
+            val creators = fresh.associate { it.id to it.creator }
+            for (universe in withPlaces(cloud, fresh)) {
+                val creator = if (showCreator) creators[universe.id].orEmpty() else ""
+                universes.put(universeJson(universe, section, creator))
+            }
+        }
+        add(games(cloud, "User", user.id, false), "own", false)
+        add(runCatching { cloud.search("Team", user.id, false) }.getOrDefault(emptyList()), "shared", true)
+        add(games(cloud, "User", user.id, true), "archived", false)
+        add(runCatching { cloud.search("Team", user.id, true) }.getOrDefault(emptyList()), "archived", true)
+        val added = extra.filter { it !in seen }
+        for (universe in cloud.universes(added)) universes.put(universeJson(universe, "shared"))
+        val groups = JSONArray()
+        for (group in cloud.manageableGroups()) {
+            groups.put(
+                JSONObject().put("id", group.id).put("name", group.name).put("loaded", false).put("universes", JSONArray()),
+            )
+        }
+        return JSONObject()
+            .put("keyName", "")
+            .put("canDownload", true)
+            .put("canPublish", true)
+            .put("user", JSONObject().put("id", user.id).put("name", user.name).put("displayName", user.displayName))
+            .put("universes", universes)
+            .put("groups", groups)
+    }
+
+    private fun summarize(account: Accounts.Account): JSONObject =
+        if (account.isCookie) summarizeCookie(account.secret, account.extra) else summarizeKey(account.secret, account.extra)
 
     /**
      * Runs [work] on the network thread with the busy flag up; a [CloudError]
@@ -459,51 +531,101 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun cloudConnect(key: String) = cloudTask {
-        val summary = summarize(key)
-        vault.save(key)
-        synchronized(this) {
-            apiKey = key
-            apiKeyLoaded = true
+    private fun cloudConnect(kind: String, secret: String) = cloudTask {
+        val summary = if (kind == Accounts.KIND_COOKIE) {
+            summarizeCookie(secret, emptyList())
+        } else {
+            summarizeKey(secret, emptyList())
         }
-        cloudPrefs.edit().putString("summary", summary.toString()).apply()
+        synchronized(accounts) { accounts.add(kind, secret, summary) }
     }
 
+    /** Re-reads the active account; a group the user had open stays loaded. */
     private fun cloudRefresh() {
-        val key = storedKey() ?: return
-        cloudTask { cloudPrefs.edit().putString("summary", summarize(key).toString()).apply() }
+        val account = active() ?: return
+        cloudTask {
+            val summary = summarize(account)
+            synchronized(accounts) {
+                val old = account.summary.optJSONArray("groups")
+                val fresh = summary.optJSONArray("groups")
+                if (old != null && fresh != null) {
+                    for (i in 0 until fresh.length()) {
+                        val group = fresh.optJSONObject(i) ?: continue
+                        val before = (0 until old.length()).mapNotNull { old.optJSONObject(it) }
+                            .firstOrNull { it.optString("id") == group.optString("id") && it.optBoolean("loaded") }
+                        if (before != null) {
+                            group.put("loaded", true).put("universes", before.optJSONArray("universes") ?: JSONArray())
+                        }
+                    }
+                }
+                account.summary = summary
+                accounts.save()
+            }
+        }
+    }
+
+    /** Fetches the games of group [id] for the active (signed-in) account. */
+    private fun cloudGroup(id: String) {
+        val account = active()?.takeIf { it.isCookie } ?: return
+        cloudTask {
+            val cloud = RobloxCloud(account.secret, cookie = true)
+            val list = JSONArray()
+            val live = games(cloud, "Group", id, false)
+            for (universe in withPlaces(cloud, live)) list.put(universeJson(universe, "own"))
+            val archived = runCatching { games(cloud, "Group", id, true) }.getOrDefault(emptyList())
+                .filter { game -> live.none { it.id == game.id } }
+            for (universe in withPlaces(cloud, archived)) list.put(universeJson(universe, "archived"))
+            synchronized(accounts) {
+                val groups = account.summary.optJSONArray("groups") ?: return@synchronized
+                for (i in 0 until groups.length()) {
+                    val group = groups.optJSONObject(i) ?: continue
+                    if (group.optString("id") == id) group.put("loaded", true).put("universes", list)
+                }
+                accounts.save()
+            }
+        }
     }
 
     private fun cloudAddPlace(placeId: String) {
-        val key = storedKey() ?: return
+        val account = active() ?: return
         cloudTask {
-            val universe = RobloxCloud(key).universeOf(placeId)
-            val extra = extraUniverses().toMutableList()
-            if (universe !in extra) extra += universe
-            cloudPrefs.edit().putString("extra", JSONArray(extra).toString()).apply()
-            cloudPrefs.edit().putString("summary", summarize(key).toString()).apply()
+            val universe = RobloxCloud(account.secret, account.isCookie).universeOf(placeId)
+            synchronized(accounts) { if (universe !in account.extra) account.extra += universe }
+            val summary = summarize(account)
+            synchronized(accounts) {
+                account.summary = summary
+                accounts.save()
+            }
         }
     }
 
-    private fun cloudDisconnect() {
-        vault.clear()
-        synchronized(this) {
-            apiKey = null
-            apiKeyLoaded = true
-        }
-        cloudPrefs.edit().clear().apply()
+    private fun cloudSwitch(id: String) {
+        synchronized(accounts) { accounts.setActive(id) }
         cloudError = ""
         cloudChanged()
     }
 
+    /** Removes the active account from the phone (the others stay). */
+    private fun cloudDisconnect() {
+        synchronized(accounts) { accounts.active()?.let { accounts.remove(it.id) } }
+        cloudError = ""
+        cloudChanged()
+    }
+
+    /** Opens roblox.com's sign-in page; [LoginActivity] hands back the session. */
+    private fun cloudLogin() {
+        runCatching { startActivityForResult(Intent(this, LoginActivity::class.java), REQUEST_LOGIN) }
+            .onFailure { cloudError = "Не удалось открыть вход: ${it.message}"; cloudChanged() }
+    }
+
     private fun cloudOpen(universe: String, place: String, name: String) {
-        val key = storedKey()
-        if (key == null) {
+        val account = active()
+        if (account == null) {
             js("rbxOpenFailed(${quote("Аккаунт Roblox не подключён")})")
             return
         }
         net.execute {
-            val result = runCatching { RobloxCloud(key).download(place) }
+            val result = runCatching { RobloxCloud(account.secret, account.isCookie).download(place) }
             runOnUiThread {
                 result.fold(
                     onSuccess = { bytes ->
@@ -522,13 +644,13 @@ class MainActivity : Activity() {
     }
 
     private fun cloudUpload(universe: String, place: String, bytes: ByteArray, xml: Boolean, publish: Boolean) {
-        val key = storedKey()
-        if (key == null) {
+        val account = active()
+        if (account == null) {
             js("rbxCloudUploaded(false, 0, ${quote("Аккаунт Roblox не подключён")})")
             return
         }
         net.execute {
-            val result = runCatching { RobloxCloud(key).upload(universe, place, bytes, xml, publish) }
+            val result = runCatching { RobloxCloud(account.secret, account.isCookie).upload(universe, place, bytes, xml, publish) }
             result.fold(
                 onSuccess = { js("rbxCloudUploaded(true, $it, '')") },
                 onFailure = {
@@ -581,7 +703,7 @@ class MainActivity : Activity() {
             pendingUri?.let { openUri(it, persist = false) }
             pendingUri = null
             // Pick up games added or permissions changed since last time.
-            net.execute { if (storedKey() != null) runOnUiThread { cloudRefresh() } }
+            net.execute { if (active() != null) runOnUiThread { cloudRefresh() } }
         }
 
         @JavascriptInterface
@@ -693,7 +815,21 @@ class MainActivity : Activity() {
         fun cloudState(): String = this@MainActivity.cloudState()
 
         @JavascriptInterface
-        fun cloudConnect(key: String) = runOnUiThread { this@MainActivity.cloudConnect(key.trim()) }
+        fun cloudConnect(key: String) = runOnUiThread { this@MainActivity.cloudConnect(Accounts.KIND_KEY, key.trim()) }
+
+        @JavascriptInterface
+        fun cloudConnectCookie(cookie: String) = runOnUiThread {
+            this@MainActivity.cloudConnect(Accounts.KIND_COOKIE, LoginActivity.cleanCookie(cookie))
+        }
+
+        @JavascriptInterface
+        fun cloudLogin() = runOnUiThread { this@MainActivity.cloudLogin() }
+
+        @JavascriptInterface
+        fun cloudSwitch(id: String) = runOnUiThread { this@MainActivity.cloudSwitch(id) }
+
+        @JavascriptInterface
+        fun cloudGroup(id: String) = runOnUiThread { this@MainActivity.cloudGroup(id) }
 
         @JavascriptInterface
         fun cloudDisconnect() = runOnUiThread { this@MainActivity.cloudDisconnect() }
@@ -724,6 +860,7 @@ class MainActivity : Activity() {
         private const val HOST = "appassets.androidplatform.net"
         private const val REQUEST_OPEN = 1
         private const val REQUEST_CREATE = 2
+        private const val REQUEST_LOGIN = 3
         private const val MAX_RECENTS = 12
     }
 }
