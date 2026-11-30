@@ -49,6 +49,16 @@ function deliver(name, bytes, writable) {
   }, 40);
 }
 
+// Hands bytes to the Android app: the bridge only carries strings, so
+// base64 in chunks the app stages until the call that uses them.
+function stage(bytes) {
+  android.saveBegin();
+  const chunk = 3 * 256 * 1024;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    android.saveChunk(toBase64(bytes.subarray(i, i + chunk)));
+  }
+}
+
 function toBase64(bytes) {
   let out = "";
   const step = 0x8000;
@@ -68,12 +78,7 @@ window.rbxHost = {
   save(name, view, overwrite) {
     const bytes = view.slice();
     if (android) {
-      // The bridge only carries strings: base64 in chunks, then commit.
-      android.saveBegin();
-      const chunk = 3 * 256 * 1024;
-      for (let i = 0; i < bytes.length; i += chunk) {
-        android.saveChunk(toBase64(bytes.subarray(i, i + chunk)));
-      }
+      stage(bytes);
       android.saveCommit(name, overwrite);
       return;
     }
@@ -106,6 +111,27 @@ window.rbxHost = {
   },
   exit() {
     if (android) android.exit();
+  },
+  openUrl(url) {
+    if (android) android.openUrl(url);
+    else setTimeout(() => open(url, "_blank", "noopener"), 0);
+  },
+
+  // The Roblox account. Only the Android app can reach Roblox's servers
+  // (a page cannot: they do not allow cross-origin calls), and only it
+  // holds the API key; the page sees the summary in `cloudState`.
+  cloudState() {
+    return android?.cloudState ? android.cloudState() : "{}";
+  },
+  cloudConnect(key) { android?.cloudConnect(key); },
+  cloudDisconnect() { android?.cloudDisconnect(); },
+  cloudRefresh() { android?.cloudRefresh(); },
+  cloudAddPlace(place) { android?.cloudAddPlace(place); },
+  cloudOpen(universe, place, name) { android?.cloudOpen(universe, place, name); },
+  cloudUpload(universe, place, view, xml, publish) {
+    if (!android) return;
+    stage(view.slice());
+    android.cloudUpload(universe, place, xml, publish);
   },
 };
 
@@ -147,6 +173,24 @@ window.rbxSaved = (ok, name, message, writable) =>
   app.rbx_saved(!!ok, name || "", message || "", !!writable);
 window.rbxBack = () => app.rbx_back();
 window.rbxRecentsChanged = () => app.rbx_recents_changed();
+window.rbxCloudChanged = () => app.rbx_cloud_changed();
+window.rbxCloudUploaded = (ok, version, message) =>
+  app.rbx_cloud_uploaded(!!ok, Number(version) || 0, message || "");
+// A downloaded place is waiting at /doc/current.
+window.rbxOpenCloud = async (name, universe, place) => {
+  app.rbx_loading(name);
+  try {
+    const response = await fetch("/doc/current?" + Date.now());
+    if (!response.ok) throw new Error(response.status + " " + response.statusText);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    setTimeout(() => {
+      try { app.rbx_open_cloud(name, bytes, String(universe), String(place)); }
+      catch (err) { app.rbx_open_failed(String(err)); }
+    }, 40);
+  } catch (err) {
+    app.rbx_open_failed(String(err));
+  }
+};
 
 // The code font must be in before the editor measures a character.
 try { await document.fonts.load('13px "JetBrains Mono"'); } catch (err) {}

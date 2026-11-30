@@ -6889,6 +6889,7 @@ dependencies = [
  "rbx_dom",
  "rbx_reflection",
  "rbx_xml",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

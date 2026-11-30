@@ -8,6 +8,7 @@ use std::fmt::Write;
 
 use rbx_dom::{Ref, WeakDom};
 
+use crate::cloud::CloudState;
 use crate::document::{script_kind, Document, Format, Kind, ScriptKind};
 use crate::explorer::{find_folded, path_names, Explorer, Row};
 use crate::highlight::{push_escaped, render_line, State};
@@ -66,7 +67,7 @@ fn file_icon(name: &str) -> &'static str {
 }
 
 /// The start screen.
-pub fn home(recents: &[Recent], theme_icon: &str) -> String {
+pub fn home(recents: &[Recent], theme_icon: &str, cloud: &CloudState) -> String {
     let mut out = String::new();
     out.push_str("<section class=\"screen\" data-screen=\"home\"><header class=\"top-bar medium\"><div class=\"row\">");
     out.push_str(&icon_btn("theme", theme_icon, "Тема", ""));
@@ -86,6 +87,7 @@ pub fn home(recents: &[Recent], theme_icon: &str) -> String {
         "<div class=\"actions\"><button class=\"btn filled large has-icon st\" data-act=\"pick\">{}Выбрать файл</button></div></div>",
         icon(s::FOLDER_OPEN)
     );
+    out.push_str(&home_cloud_card(cloud));
     if !recents.is_empty() {
         out.push_str("<div class=\"section-title\">Недавние</div><div class=\"list card\">");
         for recent in recents {
@@ -108,6 +110,199 @@ pub fn home(recents: &[Recent], theme_icon: &str) -> String {
         );
     }
     out.push_str("</div></div></section>");
+    out
+}
+
+/// The home screen's way into the Roblox account screen.
+fn home_cloud_card(cloud: &CloudState) -> String {
+    let (head, sup) = if !cloud.available {
+        (
+            "Плейсы Roblox".to_string(),
+            "Доступно в приложении для Android".to_string(),
+        )
+    } else if cloud.connected {
+        let user = cloud.user_label();
+        let places = plural(cloud.place_count(), "плейс", "плейса", "плейсов");
+        (
+            if user.is_empty() {
+                "Мои плейсы в Roblox".to_string()
+            } else {
+                user
+            },
+            format!("Аккаунт подключён · {places}"),
+        )
+    } else {
+        (
+            "Мои плейсы в Roblox".to_string(),
+            "Подключите аккаунт: открывайте, сохраняйте и публикуйте".to_string(),
+        )
+    };
+    format!(
+        "<div class=\"section-title\">Roblox</div><div class=\"list card\"><button class=\"li two st\" data-act=\"cloud\"><span class=\"lead\">{}</span><span class=\"txt\"><div class=\"head\">{}</div><div class=\"sup\">{}</div></span><span class=\"trail\">{}</span></button></div>",
+        icon(if cloud.connected { s::CLOUD_FILL } else { s::CLOUD }),
+        esc(&head),
+        esc(&sup),
+        icon(s::CHEVRON_RIGHT)
+    )
+}
+
+/// Where API keys are made.
+pub const CREDENTIALS_URL: &str = "https://create.roblox.com/dashboard/credentials";
+
+/// The Roblox account screen: the key setup when no key is stored, the
+/// user's experiences and places when one is.
+pub fn cloud_screen(cloud: &CloudState) -> String {
+    let mut out = String::from(
+        "<section class=\"screen\" data-screen=\"cloud\"><header class=\"top-bar has-sub\">",
+    );
+    out.push_str(&icon_btn(
+        "cloud-back",
+        s::ARROW_BACK,
+        "Назад",
+        " on-surface",
+    ));
+    let subtitle = if cloud.connected {
+        cloud.user_label()
+    } else {
+        "Open Cloud".to_string()
+    };
+    let _ = write!(
+        out,
+        "<div class=\"titles\"><div class=\"title\">Roblox</div><div class=\"subtitle\">{}</div></div>",
+        esc(&subtitle)
+    );
+    if cloud.connected {
+        out.push_str(&icon_btn("cloud-refresh", s::REFRESH, "Обновить", ""));
+        out.push_str(&icon_btn("cloud-menu", s::MORE_VERT, "Ещё", ""));
+    }
+    out.push_str("</header>");
+    if cloud.busy {
+        out.push_str("<div class=\"progress\"><div></div></div>");
+    }
+    out.push_str("<div class=\"scroll\"><div class=\"home\">");
+    if !cloud.error.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"banner error\">{}<span>{}</span></div>",
+            icon(s::ERROR),
+            esc(&cloud.error)
+        );
+    }
+    if !cloud.available {
+        let _ = write!(
+            out,
+            "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Только в приложении для Android</div><div>Браузер не пускает страницу к серверам Roblox. Установите RBX Explorer на телефон — там можно подключить аккаунт.</div></div>",
+            icon(s::CLOUD_OFF)
+        );
+    } else if !cloud.connected {
+        out.push_str(&cloud_setup(cloud.busy));
+    } else {
+        out.push_str(&cloud_places(cloud));
+    }
+    out.push_str("</div></div></section>");
+    out
+}
+
+/// Connecting: what key to make and where to paste it.
+fn cloud_setup(busy: bool) -> String {
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "<div class=\"hero tonal\"><div class=\"art\">{}</div><h2>Подключите Roblox</h2><p>Откройте свои плейсы, правьте скрипты и сохраняйте или публикуйте их обратно — без компьютера.</p></div>",
+        svg(s::CLOUD_FILL, "")
+    );
+    out.push_str("<div class=\"section-title\">Как подключить</div><div class=\"card steps\"><ol>");
+    out.push_str("<li>Откройте <b>Creator Dashboard → Open Cloud → API Keys</b> и нажмите <b>Create API Key</b>.</li>");
+    out.push_str("<li>В <b>Access Permissions</b> добавьте:<ul><li><b>universe-places</b> → <b>Write</b>, выберите свои игры — это сохранение и публикация;</li><li><b>legacy-asset</b> → <b>Manage</b> — это скачивание плейсов.</li></ul></li>");
+    out.push_str(
+        "<li>Нажмите <b>Save &amp; Generate key</b>, скопируйте ключ и вставьте его ниже.</li>",
+    );
+    out.push_str("</ol>");
+    let _ = write!(
+        out,
+        "<button class=\"btn text has-icon st\" data-act=\"cloud-dashboard\">{}Открыть Creator Dashboard</button></div>",
+        icon(s::OPEN_IN_NEW)
+    );
+    let _ = write!(
+        out,
+        "<label class=\"field\"><input id=\"cloud-key\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Вставьте ключ\"{}><span class=\"lbl\">API-ключ</span></label>",
+        if busy { " disabled" } else { "" }
+    );
+    let _ = write!(
+        out,
+        "<div class=\"actions-row\"><button class=\"btn filled large has-icon st\" data-act=\"cloud-connect\"{}>{}{}</button></div>",
+        if busy { " disabled" } else { "" },
+        icon(s::KEY),
+        if busy { "Проверяю ключ…" } else { "Подключить" }
+    );
+    out.push_str("<p class=\"note\">Ключ хранится только на этом телефоне, в зашифрованном виде, и уходит только на серверы Roblox. Отозвать его можно в Creator Dashboard в любой момент. Вход по логину и паролю приложение не использует.</p>");
+    out
+}
+
+/// Connected: the experiences and their places.
+fn cloud_places(cloud: &CloudState) -> String {
+    let mut out = String::new();
+    let mut missing = Vec::new();
+    if !cloud.can_download {
+        missing.push("<b>legacy-asset → Manage</b> (без него плейсы не скачать)");
+    }
+    if !cloud.can_publish {
+        missing.push("<b>universe-places → Write</b> (без него не сохранить и не опубликовать)");
+    }
+    if !missing.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"banner\">{}<span>Ключу не хватает прав: {}. Добавьте их ключу в Creator Dashboard и нажмите «Обновить».</span></div>",
+            icon(s::INFO),
+            missing.join(", ")
+        );
+    }
+    if cloud.universes.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"empty\"><div class=\"badge-icon\">{}</div><div class=\"t\">Игр пока не видно</div><div>Ключ не ограничен конкретными играми, или у вас их нет. Выберите игры в разрешении <b>universe-places</b> ключа — или добавьте плейс по его ID.</div><button class=\"btn tonal has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>",
+            icon(s::ROCKET_LAUNCH),
+            icon(s::ADD)
+        );
+        return out;
+    }
+    for universe in &cloud.universes {
+        let _ = write!(
+            out,
+            "<div class=\"section-title\">{}</div><div class=\"list card\">",
+            esc(if universe.name.is_empty() {
+                &universe.id
+            } else {
+                &universe.name
+            })
+        );
+        if universe.places.is_empty() {
+            out.push_str("<div class=\"li\"><span class=\"txt\"><div class=\"sup\">Плейсы не найдены</div></span></div>");
+        }
+        for place in &universe.places {
+            let detail = if place.root {
+                format!("Стартовый плейс · ID {}", place.id)
+            } else {
+                format!("ID {}", place.id)
+            };
+            let _ = write!(
+                out,
+                "<button class=\"li two st\" data-act=\"cloud-open\" data-u=\"{}\" data-p=\"{}\"><span class=\"lead\">{}</span><span class=\"txt\"><div class=\"head\">{}</div><div class=\"sup\">{}</div></span><span class=\"trail\">{}</span></button>",
+                esc(&universe.id),
+                esc(&place.id),
+                icon(s::C_PUBLIC),
+                esc(if place.name.is_empty() { &place.id } else { &place.name }),
+                esc(&detail),
+                icon(s::CLOUD_DOWNLOAD)
+            );
+        }
+        out.push_str("</div>");
+    }
+    let _ = write!(
+        out,
+        "<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"cloud-add\">{}Добавить плейс по ID</button></div>",
+        icon(s::ADD)
+    );
     out
 }
 
@@ -770,6 +965,31 @@ mod tests {
         ))
         .unwrap();
         Document::open("FPS.rbxm", &bytes).unwrap()
+    }
+
+    #[test]
+    fn cloud_screens_render() {
+        let browser = CloudState::default();
+        assert!(home(&[], s::CONTRAST, &browser).contains("Доступно в приложении для Android"));
+        assert!(cloud_screen(&browser).contains("Только в приложении для Android"));
+
+        let setup = CloudState::parse(r#"{"available":true}"#);
+        let html = cloud_screen(&setup);
+        assert!(html.contains("id=\"cloud-key\"") && html.contains("data-act=\"cloud-connect\""));
+        assert!(!html.contains("cloud-refresh"));
+
+        let connected = CloudState::parse(
+            r#"{"available":true,"connected":true,"canDownload":true,
+                "user":{"id":"1","name":"me","displayName":"Me <3"},
+                "universes":[{"id":"10","name":"Obby & Co","places":[{"id":"20","name":"Lobby","root":true}]}]}"#,
+        );
+        let html = cloud_screen(&connected);
+        assert!(html.contains("data-u=\"10\" data-p=\"20\""));
+        assert!(html.contains("Obby &amp; Co") && html.contains("Me &lt;3 (@me)"));
+        assert!(html.contains("Стартовый плейс · ID 20"));
+        // The key cannot publish: say which permission is missing.
+        assert!(html.contains("universe-places → Write"));
+        assert!(home(&[], s::CONTRAST, &connected).contains("Аккаунт подключён · 1 плейс"));
     }
 
     #[test]

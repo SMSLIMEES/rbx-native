@@ -45,7 +45,11 @@ import java.util.concurrent.Executors
  *    writes them back (or to a new file) through the Storage Access
  *    Framework;
  *  - keeps the recent-file list, tints the system bars to the page's theme,
- *    and turns the back gesture into the page's own back.
+ *    and turns the back gesture into the page's own back;
+ *  - talks to Roblox for the account screen ([RobloxCloud]): checks the
+ *    user's Open Cloud API key, lists their games and places, downloads a
+ *    place and saves or publishes it back. The key stays here, encrypted
+ *    ([KeyVault]); the page only sees a summary (`cloudState`).
  *
  * The bridge the page sees as `window.Android` is [Bridge]; the page's side
  * of the contract is `crates/rbx_explorer/web/index.html`.
@@ -53,6 +57,9 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private val io = Executors.newSingleThreadExecutor()
+
+    /** Roblox requests, apart from file IO so a slow network blocks nothing else. */
+    private val net = Executors.newSingleThreadExecutor()
 
     /** The bytes `/doc/current` serves: the file being opened right now. */
     @Volatile
@@ -136,6 +143,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         io.shutdown()
+        net.shutdownNow()
         web.destroy()
         super.onDestroy()
     }
@@ -355,6 +363,182 @@ class MainActivity : Activity() {
         js("rbxRecentsChanged()")
     }
 
+    // ---- the Roblox account ----------------------------------------------
+
+    private val vault by lazy { KeyVault(this) }
+    private val cloudPrefs by lazy { getSharedPreferences("roblox", MODE_PRIVATE) }
+
+    /** The stored API key, decrypted once. */
+    @Volatile
+    private var apiKey: String? = null
+    private var apiKeyLoaded = false
+
+    @Volatile
+    private var cloudBusy = false
+
+    @Volatile
+    private var cloudError = ""
+
+    @Synchronized
+    private fun storedKey(): String? {
+        if (!apiKeyLoaded) {
+            apiKey = vault.load()
+            apiKeyLoaded = true
+        }
+        return apiKey
+    }
+
+    /** The page's view of the account; see `crates/rbx_explorer/src/cloud.rs`. */
+    private fun cloudState(): String {
+        val connected = storedKey() != null
+        val summary = if (connected) {
+            runCatching { JSONObject(cloudPrefs.getString("summary", "{}") ?: "{}") }.getOrDefault(JSONObject())
+        } else {
+            JSONObject()
+        }
+        return summary
+            .put("available", true)
+            .put("connected", connected)
+            .put("busy", cloudBusy)
+            .put("error", cloudError)
+            .toString()
+    }
+
+    private fun cloudChanged() = js("rbxCloudChanged()")
+
+    /** Universes the user added by place id, beyond what the key lists. */
+    private fun extraUniverses(): List<String> {
+        val list = runCatching { JSONArray(cloudPrefs.getString("extra", "[]")) }.getOrDefault(JSONArray())
+        return (0 until list.length()).map { list.optString(it) }.filter { it.isNotEmpty() }
+    }
+
+    /** Asks Roblox what [key] may do and what it can see; blocking. */
+    private fun summarize(key: String): JSONObject {
+        val cloud = RobloxCloud(key)
+        val info = cloud.introspect()
+        val user = cloud.user(info.userId)
+        val ids = LinkedHashSet(info.universes)
+        ids += extraUniverses()
+        if (info.allUniverses && info.universes.isEmpty()) ids += cloud.publicGames(info.userId)
+        val universes = JSONArray()
+        for (universe in cloud.universes(ids.toList())) {
+            val places = JSONArray()
+            for (place in universe.places) {
+                places.put(JSONObject().put("id", place.id).put("name", place.name).put("root", place.root))
+            }
+            universes.put(JSONObject().put("id", universe.id).put("name", universe.name).put("places", places))
+        }
+        return JSONObject()
+            .put("keyName", info.name)
+            .put("canDownload", info.canDownload)
+            .put("canPublish", info.canPublish)
+            .put(
+                "user",
+                user?.let { JSONObject().put("id", it.id).put("name", it.name).put("displayName", it.displayName) },
+            )
+            .put("universes", universes)
+    }
+
+    /**
+     * Runs [work] on the network thread with the busy flag up; a [CloudError]
+     * (or anything else) lands in the account screen's error banner.
+     */
+    private fun cloudTask(work: () -> Unit) {
+        if (cloudBusy) return
+        cloudBusy = true
+        cloudError = ""
+        cloudChanged()
+        net.execute {
+            val result = runCatching(work)
+            cloudBusy = false
+            result.exceptionOrNull()?.let {
+                Log.w(TAG, "roblox", it)
+                cloudError = it.message ?: it.toString()
+            }
+            cloudChanged()
+        }
+    }
+
+    private fun cloudConnect(key: String) = cloudTask {
+        val summary = summarize(key)
+        vault.save(key)
+        synchronized(this) {
+            apiKey = key
+            apiKeyLoaded = true
+        }
+        cloudPrefs.edit().putString("summary", summary.toString()).apply()
+    }
+
+    private fun cloudRefresh() {
+        val key = storedKey() ?: return
+        cloudTask { cloudPrefs.edit().putString("summary", summarize(key).toString()).apply() }
+    }
+
+    private fun cloudAddPlace(placeId: String) {
+        val key = storedKey() ?: return
+        cloudTask {
+            val universe = RobloxCloud(key).universeOf(placeId)
+            val extra = extraUniverses().toMutableList()
+            if (universe !in extra) extra += universe
+            cloudPrefs.edit().putString("extra", JSONArray(extra).toString()).apply()
+            cloudPrefs.edit().putString("summary", summarize(key).toString()).apply()
+        }
+    }
+
+    private fun cloudDisconnect() {
+        vault.clear()
+        synchronized(this) {
+            apiKey = null
+            apiKeyLoaded = true
+        }
+        cloudPrefs.edit().clear().apply()
+        cloudError = ""
+        cloudChanged()
+    }
+
+    private fun cloudOpen(universe: String, place: String, name: String) {
+        val key = storedKey()
+        if (key == null) {
+            js("rbxOpenFailed(${quote("Аккаунт Roblox не подключён")})")
+            return
+        }
+        net.execute {
+            val result = runCatching { RobloxCloud(key).download(place) }
+            runOnUiThread {
+                result.fold(
+                    onSuccess = { bytes ->
+                        current = bytes
+                        // Not a file: "save" goes back to Roblox, never over a file.
+                        currentUri = null
+                        js("rbxOpenCloud(${quote(name)}, ${quote(universe)}, ${quote(place)})")
+                    },
+                    onFailure = {
+                        Log.w(TAG, "download $place", it)
+                        js("rbxOpenFailed(${quote(it.message ?: it.toString())})")
+                    },
+                )
+            }
+        }
+    }
+
+    private fun cloudUpload(universe: String, place: String, bytes: ByteArray, xml: Boolean, publish: Boolean) {
+        val key = storedKey()
+        if (key == null) {
+            js("rbxCloudUploaded(false, 0, ${quote("Аккаунт Roblox не подключён")})")
+            return
+        }
+        net.execute {
+            val result = runCatching { RobloxCloud(key).upload(universe, place, bytes, xml, publish) }
+            result.fold(
+                onSuccess = { js("rbxCloudUploaded(true, $it, '')") },
+                onFailure = {
+                    Log.w(TAG, "upload $place", it)
+                    js("rbxCloudUploaded(false, 0, ${quote(it.message ?: it.toString())})")
+                },
+            )
+        }
+    }
+
     // ---- system bars -----------------------------------------------------
 
     private fun setBars(dark: Boolean) {
@@ -396,6 +580,8 @@ class MainActivity : Activity() {
             pageReady = true
             pendingUri?.let { openUri(it, persist = false) }
             pendingUri = null
+            // Pick up games added or permissions changed since last time.
+            net.execute { if (storedKey() != null) runOnUiThread { cloudRefresh() } }
         }
 
         @JavascriptInterface
@@ -495,6 +681,40 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun exit() = runOnUiThread { if (!isFinishing) finish() }
+
+        /** Links out of the app (Creator Dashboard): https only, to the browser. */
+        @JavascriptInterface
+        fun openUrl(url: String) = runOnUiThread {
+            val uri = Uri.parse(url)
+            if (uri.scheme == "https") runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+        }
+
+        @JavascriptInterface
+        fun cloudState(): String = this@MainActivity.cloudState()
+
+        @JavascriptInterface
+        fun cloudConnect(key: String) = runOnUiThread { this@MainActivity.cloudConnect(key.trim()) }
+
+        @JavascriptInterface
+        fun cloudDisconnect() = runOnUiThread { this@MainActivity.cloudDisconnect() }
+
+        @JavascriptInterface
+        fun cloudRefresh() = runOnUiThread { this@MainActivity.cloudRefresh() }
+
+        @JavascriptInterface
+        fun cloudAddPlace(place: String) = runOnUiThread { this@MainActivity.cloudAddPlace(place) }
+
+        @JavascriptInterface
+        fun cloudOpen(universe: String, place: String, name: String) =
+            runOnUiThread { this@MainActivity.cloudOpen(universe, place, name) }
+
+        /** Uploads what `saveBegin`/`saveChunk` staged. */
+        @JavascriptInterface
+        fun cloudUpload(universe: String, place: String, xml: Boolean, publish: Boolean) {
+            val bytes = saveBuffer.toByteArray()
+            saveBuffer = ByteArrayOutputStream()
+            runOnUiThread { this@MainActivity.cloudUpload(universe, place, bytes, xml, publish) }
+        }
     }
 
     companion object {

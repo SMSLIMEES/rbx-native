@@ -19,7 +19,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, KeyboardEvent};
 
-use crate::document::{Document, Format};
+use crate::cloud::{place_file_name, place_id_from, CloudState, CloudTarget};
+use crate::document::{Document, Format, Kind};
 use crate::explorer::{all_scripts, path_names, Explorer};
 use crate::history::History;
 use crate::icons::symbols as s;
@@ -43,11 +44,32 @@ extern "C" {
     fn copy(text: &str);
     #[wasm_bindgen(js_namespace = rbxHost)]
     fn exit();
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = openUrl)]
+    fn open_url(url: &str);
+
+    // The Roblox account (see `crate::cloud`). The host answers each of
+    // these later, through `rbx_cloud_changed`, `rbx_open_cloud` /
+    // `rbx_open_failed` and `rbx_cloud_uploaded`.
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudState)]
+    fn cloud_state() -> String;
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudConnect)]
+    fn cloud_connect(key: &str);
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudDisconnect)]
+    fn cloud_disconnect();
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudRefresh)]
+    fn cloud_refresh();
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudAddPlace)]
+    fn cloud_add_place(place: &str);
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudOpen)]
+    fn cloud_open(universe: &str, place: &str, name: &str);
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudUpload)]
+    fn cloud_upload(universe: &str, place: &str, bytes: &[u8], xml: bool, publish: bool);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Home,
+    Cloud,
     Loading,
     Doc,
     Editor,
@@ -97,6 +119,14 @@ struct App {
     save_as_format: Format,
     pending_save: Option<(String, Format, usize, AfterSave)>,
     snack_timer: Option<i32>,
+    /// The host's Roblox account summary, re-read on every change.
+    cloud: CloudState,
+    /// Where the open document lives on Roblox, if it came from there.
+    cloud_target: Option<CloudTarget>,
+    /// A place being downloaded: where it goes once it arrives.
+    cloud_loading: Option<CloudTarget>,
+    /// An upload in flight: format, size, whether it publishes, then what.
+    pending_cloud: Option<(Format, usize, bool, AfterSave)>,
 }
 
 thread_local! {
@@ -145,6 +175,10 @@ pub fn start() {
         save_as_format: Format::Binary,
         pending_save: None,
         snack_timer: None,
+        cloud: CloudState::default(),
+        cloud_target: None,
+        cloud_loading: None,
+        pending_cloud: None,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     install_listeners();
@@ -172,20 +206,65 @@ pub fn rbx_open(name: String, bytes: Vec<u8>, writable: bool) {
     with_app(|app| app.open(&name, &bytes, writable));
 }
 
-/// Reading a file failed before it reached us.
+/// A place downloaded from Roblox arrived: open it, bound to its place so
+/// "save" goes back there.
+#[wasm_bindgen]
+pub fn rbx_open_cloud(name: String, bytes: Vec<u8>, universe: String, place: String) {
+    with_app(|app| {
+        app.cloud_loading = None;
+        if app.open(&name, &bytes, false) {
+            app.cloud_target = Some(CloudTarget {
+                universe,
+                place,
+                name,
+            });
+        }
+    });
+}
+
+/// Reading a file (or downloading a place) failed before it reached us.
 #[wasm_bindgen]
 pub fn rbx_open_failed(message: String) {
     with_app(|app| {
+        let from_cloud = app.cloud_loading.take().is_some();
         if app.screen == Screen::Loading {
             app.screen = if app.document.is_some() {
                 Screen::Doc
+            } else if from_cloud {
+                Screen::Cloud
             } else {
                 Screen::Home
             };
             app.render();
         }
-        app.snack(&format!("Не удалось открыть файл: {message}"));
+        if from_cloud {
+            app.show_dialog(&ui::dialog(
+                Some(s::CLOUD_OFF),
+                "Не удалось скачать плейс",
+                &ui::esc(&message),
+                &[("dismiss", "Понятно", "text")],
+            ));
+        } else {
+            app.snack(&format!("Не удалось открыть файл: {message}"));
+        }
     });
+}
+
+/// The Roblox account changed (connected, refreshed, failed, busy).
+#[wasm_bindgen]
+pub fn rbx_cloud_changed() {
+    with_app(|app| {
+        app.cloud = CloudState::parse(&cloud_state());
+        if matches!(app.screen, Screen::Home | Screen::Cloud) && app.overlay != Overlay::Dialog {
+            app.render();
+        }
+    });
+}
+
+/// An upload to Roblox finished. `version`: the place's new version number.
+#[wasm_bindgen]
+pub fn rbx_cloud_uploaded(ok: bool, version: f64, message: String) {
+    with_app(|app| app.cloud_uploaded(ok, version, &message));
 }
 
 /// A save finished. `name` is the file's name now (a "save as" may rename);
@@ -358,7 +437,17 @@ impl App {
         match self.screen {
             Screen::Home => {
                 let recents = parse_recents(&recents());
-                self.set_screen(&ui::home(&recents, self.theme_icon()));
+                self.cloud = CloudState::parse(&cloud_state());
+                self.set_screen(&ui::home(&recents, self.theme_icon(), &self.cloud));
+            }
+            Screen::Cloud => {
+                self.cloud = CloudState::parse(&cloud_state());
+                // A re-render (busy, failed) keeps the key typed so far.
+                let typed = dom::input("cloud-key").map(|input| input.value());
+                self.set_screen(&ui::cloud_screen(&self.cloud));
+                if let (Some(typed), Some(input)) = (typed, dom::input("cloud-key")) {
+                    input.set_value(&typed);
+                }
             }
             Screen::Loading => {}
             Screen::Doc => self.render_doc(),
@@ -411,9 +500,12 @@ impl App {
 
     // ---- opening & saving ----------------------------------------------
 
-    fn open(&mut self, name: &str, bytes: &[u8], writable: bool) {
+    /// Shows the file; `false` (and a dialog) if it is not one.
+    fn open(&mut self, name: &str, bytes: &[u8], writable: bool) -> bool {
         match Document::open(name, bytes) {
             Ok(document) => {
+                self.cloud_target = None;
+                self.pending_cloud = None;
                 self.explorer = Explorer::new(document.dom());
                 self.scripts = all_scripts(document.dom());
                 self.document = Some(document);
@@ -429,6 +521,7 @@ impl App {
                 self.screen = Screen::Doc;
                 self.close_overlay();
                 self.render();
+                true
             }
             Err(err) => {
                 self.screen = if self.document.is_some() {
@@ -447,6 +540,7 @@ impl App {
                     ),
                     &[("dismiss", "Понятно", "text")],
                 ));
+                false
             }
         }
     }
@@ -454,6 +548,10 @@ impl App {
     /// Saves in the file's own format, back where it came from when the
     /// host can, otherwise as a new file.
     fn save(&mut self, after: AfterSave) {
+        if self.cloud_target.is_some() {
+            self.upload(false, after);
+            return;
+        }
         let Some(document) = self.document.as_ref() else {
             return;
         };
@@ -503,13 +601,27 @@ impl App {
         } else {
             name.to_string()
         };
+        // A copy saved to a file is that file now, not the Roblox place.
+        self.cloud_target = None;
+        self.mark_saved(&name, format, length, after, &format!("Сохранено: {name}"));
+    }
+
+    /// After any successful save: the document is clean as of `name`.
+    fn mark_saved(
+        &mut self,
+        name: &str,
+        format: Format,
+        length: usize,
+        after: AfterSave,
+        message: &str,
+    ) {
         if let Some(document) = self.document.as_mut() {
-            document.mark_saved(&name, format, length);
+            document.mark_saved(name, format, length);
         }
         self.histories.clear();
         if after == AfterSave::Close {
             self.close_document();
-            self.snack(&format!("Сохранено: {name}"));
+            self.snack(message);
             return;
         }
         self.refresh_dirty();
@@ -518,16 +630,137 @@ impl App {
             Screen::Editor => dom::set_hidden("ed-dirty", true),
             _ => {}
         }
-        self.snack(&format!("Сохранено: {name}"));
+        self.snack(message);
+    }
+
+    // ---- Roblox ----------------------------------------------------------
+
+    /// Sends the document to its place as a new version: saved (only
+    /// Studio sees it) or published (new servers run it).
+    fn upload(&mut self, publish: bool, after: AfterSave) {
+        let (Some(document), Some(target)) = (self.document.as_ref(), self.cloud_target.as_ref())
+        else {
+            return;
+        };
+        if self.pending_cloud.is_some() {
+            self.snack("Уже отправляю — подождите");
+            return;
+        }
+        if document.kind() == Kind::Model {
+            self.snack("Модель нельзя сохранить как плейс");
+            return;
+        }
+        let format = document.format();
+        match document.encode(format) {
+            Ok(bytes) => {
+                self.pending_cloud = Some((format, bytes.len(), publish, after));
+                let (universe, place) = (target.universe.clone(), target.place.clone());
+                self.snack(if publish {
+                    "Публикую в Roblox…"
+                } else {
+                    "Сохраняю в Roblox…"
+                });
+                cloud_upload(&universe, &place, &bytes, format == Format::Xml, publish);
+            }
+            Err(err) => self.snack(&format!("Не удалось собрать файл: {err}")),
+        }
+    }
+
+    fn cloud_uploaded(&mut self, ok: bool, version: f64, message: &str) {
+        let Some((format, length, publish, after)) = self.pending_cloud.take() else {
+            return;
+        };
+        if !ok {
+            // The "sending…" note is stale under the dialog.
+            if let Some(timer) = self.snack_timer.take() {
+                dom::clear_timeout(timer);
+            }
+            dom::set_html("snack", "");
+            self.show_dialog(&ui::dialog(
+                Some(s::CLOUD_OFF),
+                if publish {
+                    "Не удалось опубликовать"
+                } else {
+                    "Не удалось сохранить в Roblox"
+                },
+                &format!(
+                    "{}<br><br>Правки остались в приложении — можно попробовать ещё раз или сохранить копию в файл.",
+                    ui::esc(message)
+                ),
+                &[("dismiss", "Понятно", "text"), ("save-as", "Сохранить копию", "text")],
+            ));
+            return;
+        }
+        let name = self
+            .document
+            .as_ref()
+            .map(|document| document.name().to_string())
+            .unwrap_or_default();
+        let what = if publish {
+            "Опубликовано"
+        } else {
+            "Сохранено в Roblox"
+        };
+        let message = if version > 0.0 {
+            format!("{what} · версия {version}")
+        } else {
+            what.to_string()
+        };
+        self.mark_saved(&name, format, length, after, &message);
+    }
+
+    fn open_cloud_place(&mut self, universe: &str, place: &str) {
+        let name = self.cloud.place(universe, place).map_or_else(
+            || place_file_name("", place),
+            |(_, found)| place_file_name(&found.name, place),
+        );
+        self.cloud_loading = Some(CloudTarget {
+            universe: universe.to_string(),
+            place: place.to_string(),
+            name: name.clone(),
+        });
+        self.close_overlay();
+        self.screen = Screen::Loading;
+        self.set_screen(&ui::loading(&name));
+        cloud_open(universe, place, &name);
+    }
+
+    fn add_place_dialog(&mut self) {
+        self.show_dialog(&ui::dialog(
+            Some(s::ADD),
+            "Добавить плейс",
+            "<div style=\"margin-bottom:16px\">ID плейса или ссылка на игру — например, <span style=\"font-family:var(--font-mono)\">roblox.com/games/123456789</span>.</div><label class=\"field\"><input id=\"cloud-place\" type=\"text\" inputmode=\"url\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"123456789\"><span class=\"lbl\">Плейс</span></label>",
+            &[("dismiss", "Отмена", "text"), ("cloud-add-ok", "Добавить", "text")],
+        ));
+        if let Some(input) = dom::input("cloud-place") {
+            let _ = input.focus();
+        }
+    }
+
+    fn add_place(&mut self) {
+        let text = dom::input("cloud-place")
+            .map(|input| input.value())
+            .unwrap_or_default();
+        self.close_overlay();
+        match place_id_from(&text) {
+            Some(place) => cloud_add_place(&place),
+            None => self.snack("Не вижу ID плейса — нужны цифры"),
+        }
     }
 
     fn close_document(&mut self) {
+        let from_cloud = self.cloud_target.take().is_some();
+        self.pending_cloud = None;
         self.document = None;
         self.editor = None;
         self.histories.clear();
         self.scripts.clear();
         self.explorer = Explorer::default();
-        self.screen = Screen::Home;
+        self.screen = if from_cloud {
+            Screen::Cloud
+        } else {
+            Screen::Home
+        };
         self.close_overlay();
         self.render();
     }
@@ -939,6 +1172,87 @@ impl App {
             .map(Ref::new);
         match act {
             "pick" => pick(),
+            "cloud" => {
+                self.screen = Screen::Cloud;
+                self.render();
+            }
+            "cloud-back" => {
+                self.screen = Screen::Home;
+                self.render();
+            }
+            "cloud-dashboard" => {
+                self.close_overlay();
+                open_url(ui::CREDENTIALS_URL);
+            }
+            "cloud-connect" => {
+                let key = dom::input("cloud-key")
+                    .map(|input| input.value().trim().to_string())
+                    .unwrap_or_default();
+                if key.is_empty() {
+                    self.snack("Сначала вставьте API-ключ");
+                    if let Some(input) = dom::input("cloud-key") {
+                        let _ = input.focus();
+                    }
+                } else {
+                    if let Some(input) = dom::input("cloud-key") {
+                        let _ = input.blur();
+                    }
+                    cloud_connect(&key);
+                }
+            }
+            "cloud-refresh" => {
+                self.close_overlay();
+                cloud_refresh();
+            }
+            "cloud-menu" => self.show_menu(&[
+                Some(("cloud-add", s::ADD, "Добавить плейс по ID", "")),
+                Some(("cloud-dashboard", s::OPEN_IN_NEW, "Creator Dashboard", "")),
+                None,
+                Some(("cloud-disconnect", s::LOGOUT, "Отключить аккаунт", "")),
+            ]),
+            "cloud-add" => self.add_place_dialog(),
+            "cloud-add-ok" => self.add_place(),
+            "cloud-disconnect" => self.show_dialog(&ui::dialog(
+                Some(s::LOGOUT),
+                "Отключить аккаунт?",
+                "Ключ будет удалён с телефона. Сам ключ в Roblox продолжит действовать — отзовите его в Creator Dashboard, если он больше не нужен.",
+                &[("dismiss", "Отмена", "text"), ("cloud-disconnect-ok", "Отключить", "text danger")],
+            )),
+            "cloud-disconnect-ok" => {
+                self.close_overlay();
+                cloud_disconnect();
+            }
+            "cloud-open" => {
+                let universe = element.get_attribute("data-u").unwrap_or_default();
+                let place = element.get_attribute("data-p").unwrap_or_default();
+                if !universe.is_empty() && !place.is_empty() {
+                    self.open_cloud_place(&universe, &place);
+                }
+            }
+            "cloud-save" => {
+                self.close_overlay();
+                self.upload(false, AfterSave::Nothing);
+            }
+            "cloud-publish" => {
+                let name = self
+                    .cloud_target
+                    .as_ref()
+                    .map(|target| target.name.clone())
+                    .unwrap_or_default();
+                self.show_dialog(&ui::dialog(
+                    Some(s::PUBLISH),
+                    "Опубликовать?",
+                    &format!(
+                        "«{}» станет новой опубликованной версией: её получат новые серверы игры. Уже запущенные серверы доработают на старой.",
+                        ui::esc(name.trim_end_matches(".rbxl"))
+                    ),
+                    &[("dismiss", "Отмена", "text"), ("cloud-publish-ok", "Опубликовать", "filled")],
+                ));
+            }
+            "cloud-publish-ok" => {
+                self.close_overlay();
+                self.upload(true, AfterSave::Nothing);
+            }
             "recent" => {
                 if let Some(id) = element.get_attribute("data-id") {
                     open_recent(&id);
@@ -964,15 +1278,22 @@ impl App {
             "save" => {
                 self.close_overlay();
                 let dirty = self.document.as_ref().is_some_and(Document::is_dirty);
-                if !dirty && self.writable {
-                    self.snack("Изменений нет — файл уже сохранён");
+                if !dirty && (self.writable || self.cloud_target.is_some()) {
+                    self.snack(if self.cloud_target.is_some() {
+                        "Изменений нет — плейс уже сохранён в Roblox"
+                    } else {
+                        "Изменений нет — файл уже сохранён"
+                    });
                 } else {
                     self.save(AfterSave::Nothing);
                 }
             }
             "doc-menu" => {
                 let all = self.explorer.all_services();
+                let cloud = self.cloud_target.is_some();
                 self.show_menu(&[
+                    cloud.then_some(("cloud-save", s::CLOUD_UPLOAD, "Сохранить в Roblox", "")),
+                    cloud.then_some(("cloud-publish", s::PUBLISH, "Опубликовать", "")),
                     Some(("save-as", s::SAVE_AS, "Сохранить копию…", "")),
                     None,
                     Some((
@@ -1166,7 +1487,7 @@ impl App {
             "editor-menu" => {
                 let size = self.font_size;
                 let size_label = format!("{size} px");
-                self.show_menu(&[
+                let mut items = vec![
                     Some(("goto", s::FORMAT_LIST_NUMBERED, "Перейти к строке…", "")),
                     Some(("font-up", s::TEXT_INCREASE, "Крупнее", &size_label)),
                     Some(("font-down", s::TEXT_DECREASE, "Мельче", "")),
@@ -1175,8 +1496,14 @@ impl App {
                     Some(("editor-reveal", s::ACCOUNT_TREE, "Показать в дереве", "")),
                     Some(("revert", s::RESTART, "Отменить все правки", "")),
                     None,
-                    Some(("save", s::SAVE, "Сохранить файл", "")),
-                ]);
+                ];
+                if self.cloud_target.is_some() {
+                    items.push(Some(("cloud-save", s::CLOUD_UPLOAD, "Сохранить в Roblox", "")));
+                    items.push(Some(("cloud-publish", s::PUBLISH, "Опубликовать", "")));
+                } else {
+                    items.push(Some(("save", s::SAVE, "Сохранить файл", "")));
+                }
+                self.show_menu(&items);
             }
             "goto" => self.go_to_line_dialog(),
             "goto-ok" => self.go_to_line(),
@@ -1339,6 +1666,20 @@ impl App {
                 }
                 true
             }
+            "cloud-key" if name == "Enter" => {
+                if let Some(button) = dom::by_id("app").and_then(|app| {
+                    app.query_selector("[data-act=cloud-connect]")
+                        .ok()
+                        .flatten()
+                }) {
+                    self.act("cloud-connect", &button);
+                }
+                true
+            }
+            "cloud-place" if name == "Enter" => {
+                self.add_place();
+                true
+            }
             "goto" if name == "Enter" => {
                 self.go_to_line();
                 true
@@ -1399,6 +1740,11 @@ impl App {
                 } else {
                     self.request_close();
                 }
+                true
+            }
+            Screen::Cloud => {
+                self.screen = Screen::Home;
+                self.render();
                 true
             }
             Screen::Loading => true,

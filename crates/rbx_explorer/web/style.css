@@ -511,6 +511,30 @@ svg.i.xs { width: 16px; height: 16px; }
 .ro-banner { flex: none; display: flex; align-items: center; gap: 12px; padding: 8px 16px; font-size: 13px;
   background: var(--tertiary-container); color: var(--on-tertiary-container); }
 
+/* The Roblox account screen. */
+.hero.tonal { background: var(--secondary-container); color: var(--on-secondary-container); }
+.card.steps { background: var(--surface-container-low); border-radius: 16px; padding: 12px 8px 8px; font-size: 14px;
+  line-height: 20px; color: var(--on-surface-variant); }
+.card.steps ol { margin: 0; padding: 0 12px 0 32px; display: flex; flex-direction: column; gap: 10px; }
+.card.steps ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.card.steps b { color: var(--on-surface); font-weight: 500; }
+.card.steps .btn { margin-top: 8px; }
+.home .field .lbl { background: var(--surface); }
+.field input:disabled { opacity: 0.5; }
+.btn:disabled { opacity: 0.5; pointer-events: none; }
+.actions-row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.note { margin: 0; padding: 0 4px; font-size: 12px; line-height: 16px; color: var(--on-surface-variant); text-align: center; }
+.banner { display: flex; gap: 12px; align-items: flex-start; padding: 12px 16px; border-radius: 16px; font-size: 14px;
+  line-height: 20px; background: var(--tertiary-container); color: var(--on-tertiary-container); }
+.banner.error { background: var(--error-container); color: var(--on-error-container); }
+.banner svg.i { flex: none; }
+.banner b { font-weight: 500; }
+.empty .btn { margin-top: 8px; }
+.progress { flex: none; height: 4px; overflow: hidden; background: var(--secondary-container); position: relative; }
+.progress div { position: absolute; top: 0; bottom: 0; width: 40%; background: var(--primary); border-radius: 2px;
+  animation: progress 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
+@keyframes progress { from { left: -40%; } to { left: 100%; } }
+
 @media (min-width: 720px) {
   .home { max-width: 720px; margin: 0 auto; width: 100%; }
 }

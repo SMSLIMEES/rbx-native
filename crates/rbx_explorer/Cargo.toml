@@ -22,6 +22,8 @@ rbx_xml = { path = "../rbx_xml" }
 # as its default, see `rbx_binary::serialize_with_defaults`), enum names and
 # property categories for the Properties sheet, and which roots are services.
 rbx_reflection = { path = "../rbx_reflection", features = ["embedded-dump"] }
+# The Roblox account summary the Android app hands the page (`cloud`).
+serde_json = "1"
 
 # The browser side; every one already in `Cargo.lock` through the viewer's
 # own browser build.

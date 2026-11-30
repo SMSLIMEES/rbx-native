@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Nothing is fetched from the network: the page is served out of the
-         APK by MainActivity. The WebView still wants the permission to load
-         an https URL at all, intercepted or not. -->
+    <!-- The page is served out of the APK by MainActivity (the WebView
+         still wants the permission to load an https URL at all, intercepted
+         or not). The network proper is only the Roblox account screen:
+         Roblox's APIs over https, from the app, never from the page. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application

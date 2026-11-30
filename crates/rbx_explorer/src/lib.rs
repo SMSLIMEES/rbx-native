@@ -3,10 +3,12 @@
 //! properties, and read and edit their scripts, in Material 3.
 //!
 //! Everything but the DOM glue is plain Rust tested on every target:
-//! [`document`] opens and saves files, [`explorer`] orders and filters the
+//! [`document`] opens and saves files, [`cloud`] reads the Roblox account
+//! summary, [`explorer`] orders and filters the
 //! tree, [`highlight`] colours Luau, [`ui`] writes the screens' HTML. The
 //! wasm side (`web`, only on wasm32) wires it to a WebView page.
 
+pub mod cloud;
 pub mod document;
 pub mod explorer;
 pub mod highlight;
