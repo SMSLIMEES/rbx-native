@@ -83,7 +83,7 @@ const BRIDGE: &str = r#"
     cloudState: () => "{}",
     cloudConnect() {}, cloudDisconnect() {}, cloudRefresh() {}, cloudAddPlace() {},
     cloudOpen() {}, cloudUpload() {}, cloudLogin() {}, cloudConnectCookie() {},
-    cloudSwitch() {}, cloudGroup() {},
+    cloudSwitch() {}, cloudGroup() {}, cloudAttachKey() {}, cloudDetachKey() {},
   };
 })();
 "#;

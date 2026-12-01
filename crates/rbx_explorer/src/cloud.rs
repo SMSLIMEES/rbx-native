@@ -51,6 +51,13 @@ pub struct CloudState {
     pub kind: String,
     /// Groups whose places the user may edit (cookie accounts).
     pub groups: Vec<Group>,
+    /// Whether a sign-in carries an API key of its own (to save without
+    /// publishing).
+    pub has_key: bool,
+    /// Whether the key may write to every game of the user and their groups
+    /// ("Restrict by Experience" off); otherwise only [`Self::key_universes`].
+    pub key_all: bool,
+    pub key_universes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -228,12 +235,34 @@ impl CloudState {
             accounts,
             kind: text(&root, "kind"),
             groups,
+            has_key: flag(&root, "hasKey"),
+            key_all: flag(&root, "keyAll"),
+            key_universes: root
+                .get("keyUniverses")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().map(id).filter(|id| !id.is_empty()).collect())
+                .unwrap_or_default(),
         }
     }
 
     /// Whether the active account is signed in to Roblox (not a key).
     pub fn is_cookie(&self) -> bool {
         self.kind == "cookie"
+    }
+
+    /// Whether a place of universe `universe` can be saved without
+    /// publishing: always with an API key account; with a sign-in only
+    /// through its own key, if that key reaches the game.
+    pub fn can_save(&self, universe: &str) -> bool {
+        if !self.is_cookie() {
+            return true;
+        }
+        self.has_key && (self.key_all || self.key_universes.iter().any(|id| id == universe))
+    }
+
+    /// Whether saving without publishing is possible at all (some game).
+    pub fn can_save_any(&self) -> bool {
+        !self.is_cookie() || self.has_key
     }
 
     /// The universes of one section.

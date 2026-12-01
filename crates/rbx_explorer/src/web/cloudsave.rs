@@ -4,7 +4,10 @@
 
 use web_sys::Element;
 
-use super::{cloud_add_place, cloud_group, cloud_upload, dom, AfterSave, App};
+use super::{
+    cloud_add_place, cloud_attach_key, cloud_detach_key, cloud_group, cloud_upload, dom, AfterSave,
+    App,
+};
 use crate::cloud::{place_file_name, place_id_from, CloudTarget};
 use crate::document::{Format, Kind};
 use crate::icons::symbols as s;
@@ -45,7 +48,7 @@ impl App {
         let publish_only = self
             .cloud_target
             .as_ref()
-            .map_or(self.cloud.is_cookie(), |target| target.publish_only);
+            .map_or(!self.cloud.can_save_any(), |target| target.publish_only);
         save_ui::menu_items(bound, can_upload, publish_only)
     }
 
@@ -53,7 +56,7 @@ impl App {
     fn publish_only(&self) -> bool {
         self.cloud_target
             .as_ref()
-            .map_or(self.cloud.is_cookie(), |target| target.publish_only)
+            .map_or(!self.cloud.can_save_any(), |target| target.publish_only)
     }
 
     pub(super) fn cloud_save_act(&mut self, act: &str, element: &Element) {
@@ -204,6 +207,37 @@ impl App {
                 };
                 self.confirm_pick(&universe, &place);
             }
+            "cloud-key-add" => self.key_attach_dialog(),
+            "cloud-key-add-ok" => {
+                let key = dom::input("attach-key")
+                    .map(|input| input.value().trim().to_string())
+                    .unwrap_or_default();
+                if key.len() < 20 {
+                    dom::set_html(
+                        "v-error",
+                        tr!("Вставьте ключ целиком", "Paste the whole key"),
+                    );
+                    dom::set_hidden("v-error", false);
+                    return;
+                }
+                self.close_overlay();
+                self.key_wait = true;
+                self.snack(tr!("Проверяю ключ…", "Checking the key…"));
+                cloud_attach_key(&key);
+            }
+            "cloud-key-remove" => self.show_dialog(&ui::dialog(
+                Some(s::KEY),
+                tr!("Убрать API-ключ?", "Remove the API key?"),
+                tr!("Ключ будет удалён с телефона, вход останется — публиковать можно будет и дальше, а сохранять без публикации нет. Сам ключ в Roblox продолжит действовать: отзовите его в Creator Dashboard, если он больше не нужен.", "The key is removed from the phone; the sign-in stays — you can still publish, but not save without publishing. The key itself keeps working in Roblox: revoke it in Creator Dashboard if you no longer need it."),
+                &[
+                    ("dismiss", tr!("Отмена", "Cancel"), "text"),
+                    ("cloud-key-remove-ok", tr!("Убрать", "Remove"), "text danger"),
+                ],
+            )),
+            "cloud-key-remove-ok" => {
+                self.close_overlay();
+                cloud_detach_key();
+            }
             "cloud-as-ok" => {
                 let Some(pick) = self.pick.as_ref() else {
                     return;
@@ -231,16 +265,26 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Saving (not publishing) asked of a roblox.com sign-in.
+    /// Saving (not publishing) asked of a roblox.com sign-in that has no
+    /// key for this game: offer to add one, or to publish instead.
     fn needs_key_dialog(&mut self, picking: bool) {
+        let body = if self.cloud.has_key {
+            tr!("API-ключ этого аккаунта не даёт доступа к этой игре, а без ключа Roblox даёт только публиковать. Добавьте игру в разрешение <b>universe-places</b> ключа (или выключите у него <b>Restrict by Experience</b>) и нажмите «Обновить» на экране аккаунта — или замените ключ.<br><br>Игры, которыми с вами поделились другие (Team Create), ключ не охватывает: их можно только публиковать.", "This account's API key has no access to this game, and without a key Roblox only lets you publish. Add the game to the key's <b>universe-places</b> permission (or turn off its <b>Restrict by Experience</b>) — or replace the key.<br><br>Games others shared with you (Team Create) are beyond any key of yours: those can only be published.")
+        } else {
+            tr!("При входе через roblox.com Roblox даёт только публиковать плейс. Чтобы сохранять версии без публикации (как «Сохранить в Roblox» в Studio), добавьте к этому аккаунту API-ключ Open Cloud — новый аккаунт для этого не нужен.", "With a roblox.com sign-in, Roblox only lets you publish a place. To save versions without publishing (like Studio's “Save to Roblox”), add an Open Cloud API key to this account — no new account needed.")
+        };
         self.show_dialog(&ui::dialog(
             Some(s::KEY),
             tr!("Нужен API-ключ", "An API key is needed"),
-            tr!("При входе через roblox.com Roblox даёт только публиковать плейс. Сохранить версию без публикации (как «Сохранить в Roblox» в Studio) можно с API-ключом Open Cloud: главный экран → аккаунт → «Добавить аккаунт» → «API-ключ».", "With a roblox.com sign-in, Roblox only lets you publish a place. Saving a version without publishing (like Studio's “Save to Roblox”) needs an Open Cloud API key: home screen → account → “Add account” → “API key”."),
+            body,
             &[
                 ("dismiss", tr!("Отмена", "Cancel"), "text"),
                 (
-                    if picking { "cloud-publish-as" } else { "cloud-publish" },
+                    if picking {
+                        "cloud-publish-as"
+                    } else {
+                        "cloud-publish"
+                    },
                     if picking {
                         tr!("Опубликовать как…", "Publish as…")
                     } else {
@@ -248,8 +292,37 @@ impl App {
                     },
                     "text",
                 ),
+                (
+                    "cloud-key-add",
+                    if self.cloud.has_key {
+                        tr!("Заменить ключ", "Replace key")
+                    } else {
+                        tr!("Добавить ключ", "Add key")
+                    },
+                    "filled",
+                ),
             ],
         ));
+    }
+
+    /// Adding (or replacing) a sign-in's API key.
+    pub(super) fn key_attach_dialog(&mut self) {
+        self.show_dialog(&ui::dialog(
+            Some(s::KEY),
+            if self.cloud.has_key {
+                tr!("Заменить API-ключ", "Replace the API key")
+            } else {
+                tr!("API-ключ для сохранения", "An API key for saving")
+            },
+            &ui::key_attach_body(&self.cloud.user_label()),
+            &[
+                ("dismiss", tr!("Отмена", "Cancel"), "text"),
+                ("cloud-key-add-ok", tr!("Добавить", "Add"), "filled"),
+            ],
+        ));
+        if let Some(input) = dom::input("attach-key") {
+            let _ = input.focus();
+        }
     }
 
     /// The list of places to go over.
@@ -283,7 +356,31 @@ impl App {
 
     /// The account's places changed: a group's games or a place added by
     /// ID arrived while the picker is open.
-    pub(super) fn pick_cloud_changed(&mut self) {
+    pub(super) fn cloud_changed_saves(&mut self) {
+        // A key added or removed changes what "save" can do here.
+        if let Some(target) = self.cloud_target.as_mut() {
+            target.publish_only = !self.cloud.can_save(&target.universe);
+        }
+        if self.key_wait && !self.cloud.busy {
+            self.key_wait = false;
+            if self.cloud.error.is_empty() {
+                self.snack(tr!(
+                    "Ключ добавлен — теперь можно сохранять без публикации",
+                    "Key added — you can now save without publishing"
+                ));
+            } else {
+                let error = self.cloud.error.clone();
+                self.show_dialog(&ui::dialog(
+                    Some(s::KEY),
+                    tr!("Ключ не добавлен", "The key wasn't added"),
+                    &ui::esc(&error),
+                    &[
+                        ("dismiss", tr!("Понятно", "OK"), "text"),
+                        ("cloud-key-add", tr!("Ещё раз", "Try again"), "text"),
+                    ],
+                ));
+            }
+        }
         let Some(pick) = self.pick.as_mut() else {
             return;
         };
@@ -309,6 +406,10 @@ impl App {
 
     /// "Go over this place?" — with the notes fields when publishing.
     fn confirm_pick(&mut self, universe: &str, place: &str) {
+        if self.pick.as_ref().is_some_and(|pick| !pick.publish) && !self.cloud.can_save(universe) {
+            self.needs_key_dialog(true);
+            return;
+        }
         let (game, place_name, file) = match self.cloud.place(universe, place) {
             Some((found_universe, found)) => (
                 if found_universe.name.is_empty() {
@@ -333,7 +434,7 @@ impl App {
             universe: universe.to_string(),
             place: place.to_string(),
             name: file,
-            publish_only: self.cloud.is_cookie(),
+            publish_only: !self.cloud.can_save(universe),
         };
         let Some(pick) = self.pick.as_mut() else {
             return;

@@ -289,7 +289,9 @@ pub fn cloud_screen(cloud: &CloudState, view: &CloudView) -> String {
 
 /// The active account, tapped to switch or add one.
 fn account_bar(cloud: &CloudState) -> String {
-    let how = if cloud.is_cookie() {
+    let how = if cloud.is_cookie() && cloud.has_key {
+        tr!("Вход в Roblox + API-ключ", "Roblox sign-in + API key").to_string()
+    } else if cloud.is_cookie() {
         tr!("Вход в Roblox", "Roblox sign-in").to_string()
     } else if cloud.key_name.is_empty() {
         tr!("API-ключ", "API key").to_string()
@@ -346,7 +348,7 @@ fn cloud_setup(busy: bool, adding: bool) -> String {
         "<details class=\"card more\"><summary>Open Cloud API key</summary><ol>"
     ));
     out.push_str(tr!("<li>Откройте <b>Creator Dashboard → Open Cloud → API Keys</b> и нажмите <b>Create API Key</b>.</li>", "<li>Open <b>Creator Dashboard → Open Cloud → API Keys</b> and tap <b>Create API Key</b>.</li>"));
-    out.push_str(tr!("<li>В <b>Access Permissions</b> добавьте:<ul><li><b>universe-places</b> → <b>Write</b>, выберите свои игры — это сохранение и публикация;</li><li><b>legacy-asset</b> → <b>Manage</b> — это скачивание плейсов.</li></ul></li>", "<li>Under <b>Access Permissions</b> add:<ul><li><b>universe-places</b> → <b>Write</b>, pick your games — this is saving and publishing;</li><li><b>legacy-asset</b> → <b>Manage</b> — this is downloading places.</li></ul></li>"));
+    out.push_str(key_permissions_step());
     out.push_str(tr!(
         "<li>Нажмите <b>Save &amp; Generate key</b>, скопируйте ключ и вставьте его ниже.</li>",
         "<li>Tap <b>Save &amp; Generate key</b>, copy the key and paste it below.</li>"
@@ -363,7 +365,32 @@ fn cloud_setup(busy: bool, adding: bool) -> String {
         icon(s::KEY),
         if busy { tr!("Проверяю ключ…", "Checking the key…") } else { tr!("Подключить ключ", "Connect key") }
     );
-    out.push_str(tr!("<p class=\"note\">Ключ видит только игры, выбранные в его разрешениях, зато не даёт доступа к остальному аккаунту. Публикация с ключом умеет «Сохранить» отдельно от «Опубликовать».</p></details>", "<p class=\"note\">A key sees only the games chosen in its permissions, but gives no access to the rest of the account. Publishing with a key can “Save” separately from “Publish”.</p></details>"));
+    out.push_str(tr!("<p class=\"note\">Ключ не даёт доступа к остальному аккаунту и умеет «Сохранить» отдельно от «Опубликовать». Но Roblox не выдаёт ключу список игр: приложение находит только публичные игры ваши и ваших групп, остальные открываются по ID. Приватные, архивные и общие (Team Create) плейсы видны только при входе через roblox.com — <b>лучше войдите так и добавьте ключ к этому входу</b> (меню ⋮ на экране аккаунта): тогда видно всё, а сохранять можно без публикации.</p></details>", "<p class=\"note\">A key gives no access to the rest of the account and can “Save” separately from “Publish”. But Roblox gives a key no list of games: the app finds only public games of yours and your groups; others open by ID. Private, archived and shared (Team Create) places show only with a roblox.com sign-in — <b>better sign in that way and add the key to that sign-in</b> (⋮ menu on the account screen): then you see everything and can save without publishing.</p></details>"));
+    out
+}
+
+/// The "Access Permissions" step of making a key: every game, both scopes.
+fn key_permissions_step() -> &'static str {
+    tr!("<li>В <b>Access Permissions</b> добавьте:<ul><li><b>universe-places</b> → <b>Write</b> — сохранение и публикация. <b>Выключите «Restrict by Experience»</b>: тогда ключ действует во всех ваших играх и играх групп, где у вас есть права, включая будущие (приватные и архивные тоже);</li><li><b>legacy-asset</b> → <b>Manage</b> — скачивание плейсов.</li></ul></li><li>В <b>Security</b> можно оставить пустой список IP или указать <b>0.0.0.0/0</b>; срок действия — по желанию.</li>", "<li>Under <b>Access Permissions</b> add:<ul><li><b>universe-places</b> → <b>Write</b> — saving and publishing. <b>Turn off “Restrict by Experience”</b>: the key then works in all your games and the games of groups where you have rights, future ones included (private and archived too);</li><li><b>legacy-asset</b> → <b>Manage</b> — downloading places.</li></ul></li><li>Under <b>Security</b> leave the IP list empty or enter <b>0.0.0.0/0</b>; an expiry date is up to you.</li>")
+}
+
+/// The body of "add an API key to this sign-in": how to make one, and the
+/// field for it.
+pub fn key_attach_body(user: &str) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "{}", trf!("<p>Ключ добавится к входу <b>{}</b>: список плейсов останется прежним (со всеми приватными, архивными и общими), а «Сохранить в Roblox» начнёт сохранять без публикации. Ключ должен быть создан этим же аккаунтом.</p><ol>", "<p>The key is added to the <b>{}</b> sign-in: the place list stays as it is (with every private, archived and shared place), and “Save to Roblox” starts saving without publishing. The key must be made by this same account.</p><ol>", esc(user)));
+    out.push_str(tr!(
+        "<li><b>Creator Dashboard → Open Cloud → API Keys → Create API Key</b>.</li>",
+        "<li><b>Creator Dashboard → Open Cloud → API Keys → Create API Key</b>.</li>"
+    ));
+    out.push_str(key_permissions_step());
+    out.push_str(tr!(
+        "<li><b>Save &amp; Generate key</b>, скопируйте ключ и вставьте ниже.</li></ol>",
+        "<li><b>Save &amp; Generate key</b>, copy the key and paste it below.</li></ol>"
+    ));
+    let _ = write!(out, "{}", trf!("<button class=\"btn text has-icon st\" data-act=\"cloud-dashboard\">{}Открыть Creator Dashboard</button>", "<button class=\"btn text has-icon st\" data-act=\"cloud-dashboard\">{}Open Creator Dashboard</button>", icon(s::OPEN_IN_NEW)));
+    out.push_str(tr!("<label class=\"field\"><input id=\"attach-key\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Вставьте ключ\"><span class=\"lbl\">API-ключ</span></label><p class=\"note\">Игры, которыми с вами поделились другие люди, ключ не охватывает — их можно только публиковать.</p>", "<label class=\"field\"><input id=\"attach-key\" type=\"password\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"Paste the key\"><span class=\"lbl\">API key</span></label><p class=\"note\">Games other people shared with you are beyond the key — those can only be published.</p>"));
+    out.push_str("<div class=\"field-error\" id=\"v-error\" hidden></div>");
     out
 }
 
@@ -1164,8 +1191,9 @@ pub(crate) fn code_box(popup: bool) -> String {
     )
 }
 
-/// The script editor's frame; the lines are drawn by [`code_lines`].
-pub fn editor_screen(document: &Document, referent: Ref) -> String {
+/// The editor's title (the script's name, with the unsaved dot) and its
+/// kind and path; redrawn on its own when the script is renamed or moved.
+pub fn editor_titles(document: &Document, referent: Ref) -> String {
     let dom = document.dom();
     let name = dom
         .get(referent)
@@ -1173,6 +1201,24 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
         .unwrap_or_default();
     let mut path = path_names(dom, referent);
     path.pop();
+    format!(
+        "<div class=\"title\">{}<span class=\"dirty-dot\" id=\"ed-dirty\"{}></span></div><div class=\"subtitle\">{}</div>",
+        esc(&name),
+        if document.is_edited(referent) { "" } else { " hidden" },
+        if path.is_empty() {
+            script_tag_text(script_kind(dom, referent)).to_string()
+        } else {
+            format!(
+                "{} · {}",
+                script_tag_text(script_kind(dom, referent)),
+                esc(&path.join(" › "))
+            )
+        }
+    )
+}
+
+/// The script editor's frame; the lines are drawn by [`code_lines`].
+pub fn editor_screen(document: &Document, referent: Ref) -> String {
     let mut out = String::new();
     out.push_str(
         "<section class=\"screen\" data-screen=\"editor\"><header class=\"top-bar has-sub\">",
@@ -1185,18 +1231,8 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
     ));
     let _ = write!(
         out,
-        "<div class=\"titles\"><div class=\"title\">{}<span class=\"dirty-dot\" id=\"ed-dirty\"{}></span></div><div class=\"subtitle\">{}</div></div>",
-        esc(&name),
-        if document.is_edited(referent) { "" } else { " hidden" },
-        if path.is_empty() {
-            script_tag_text(script_kind(dom, referent)).to_string()
-        } else {
-            format!(
-                "{} · {}",
-                script_tag_text(script_kind(dom, referent)),
-                esc(&path.join(" › "))
-            )
-        }
+        "<div class=\"titles\" id=\"ed-titles\">{}</div>",
+        editor_titles(document, referent)
     );
     out.push_str(&icon_btn(
         "undo",

@@ -399,6 +399,14 @@ class MainActivity : Activity() {
             )
         }
         val summary = current?.let { JSONObject(it.summary.toString()) } ?: JSONObject()
+        if (current != null && current.isCookie) {
+            // The sign-in's own key, if one was added: saving without publishing.
+            summary
+                .put("hasKey", current.key.isNotEmpty())
+                .put("keyName", current.keyInfo.optString("name"))
+                .put("keyAll", current.keyInfo.optBoolean("all"))
+                .put("keyUniverses", current.keyInfo.optJSONArray("universes") ?: JSONArray())
+        }
         summary
             .put("available", true)
             .put("connected", current != null)
@@ -431,11 +439,16 @@ class MainActivity : Activity() {
         val user = cloud.user(info.userId)
         val ids = LinkedHashSet(info.universes)
         ids += extra
-        if (info.allUniverses && info.universes.isEmpty()) ids += cloud.publicGames(info.userId)
+        if (info.allUniverses) {
+            // Roblox lists no games for a key: find the public ones it may write to.
+            ids += cloud.publicGames(info.userId)
+            ids += cloud.groupGames(info.userId)
+        }
         val universes = JSONArray()
         for (universe in cloud.universes(ids.toList())) universes.put(universeJson(universe))
         return JSONObject()
             .put("keyName", info.name)
+            .put("keyAll", info.allUniverses)
             .put("canDownload", info.canDownload)
             .put("canPublish", info.canPublish)
             .put(
@@ -540,6 +553,53 @@ class MainActivity : Activity() {
             summarizeKey(secret, emptyList())
         }
         synchronized(accounts) { accounts.add(kind, secret, summary) }
+    }
+
+    /**
+     * Gives the active sign-in an API key of its own, so it can save without
+     * publishing. The key must belong to the same Roblox user and may write
+     * places.
+     */
+    private fun cloudAttachKey(key: String) {
+        val account = active()?.takeIf { it.isCookie } ?: return
+        cloudTask {
+            val info = RobloxCloud(key).introspect()
+            if (!info.canPublish) {
+                throw CloudError(
+                    L.t(
+                        "У ключа нет разрешения universe-places → Write. Добавьте его ключу в Creator Dashboard.",
+                        "The key lacks the universe-places → Write permission. Add it to the key in Creator Dashboard.",
+                    ),
+                )
+            }
+            val owner = account.userId()
+            if (info.userId.isNotEmpty() && owner.isNotEmpty() && info.userId != owner) {
+                throw CloudError(
+                    L.t(
+                        "Этот ключ создан другим аккаунтом Roblox (ID ${info.userId}). Создайте ключ, войдя в ${account.label()}.",
+                        "This key was made by another Roblox account (ID ${info.userId}). Make a key while signed in as ${account.label()}.",
+                    ),
+                )
+            }
+            synchronized(accounts) {
+                account.key = key
+                account.keyInfo = JSONObject()
+                    .put("name", info.name)
+                    .put("all", info.allUniverses)
+                    .put("universes", JSONArray(info.universes))
+                accounts.save()
+            }
+        }
+    }
+
+    private fun cloudDetachKey() {
+        synchronized(accounts) {
+            val account = accounts.active()?.takeIf { it.isCookie } ?: return
+            account.key = ""
+            account.keyInfo = JSONObject()
+            accounts.save()
+        }
+        cloudChanged()
     }
 
     /** Re-reads the active account; a group the user had open stays loaded. */
@@ -666,7 +726,33 @@ class MainActivity : Activity() {
         }
         net.execute {
             val cloud = RobloxCloud(account.secret, account.isCookie)
-            val result = runCatching { cloud.upload(universe, place, bytes, xml, publish) }
+            val result = runCatching {
+                when {
+                    // A sign-in with its own key: the key saves (and publishes, with
+                    // an exact version number); the session stays for the rest.
+                    account.isCookie && account.keyCovers(universe) -> try {
+                        RobloxCloud(account.key).upload(universe, place, bytes, xml, publish)
+                    } catch (error: CloudError) {
+                        // A game the key can't reach (someone else's, shared with
+                        // you): publishing still works through the session.
+                        if (publish && error.code in setOf(401, 403, 404)) cloud.upload(universe, place, bytes, xml, true) else throw error
+                    }
+                    account.isCookie && !publish -> throw CloudError(
+                        if (account.key.isEmpty()) {
+                            L.t(
+                                "Сохранять без публикации можно только с API-ключом: добавьте ключ к этому аккаунту.",
+                                "Saving without publishing needs an API key: add one to this account.",
+                            )
+                        } else {
+                            L.t(
+                                "API-ключ этого аккаунта не даёт доступа к этой игре. Добавьте её в разрешение universe-places ключа или снимите «Restrict by Experience».",
+                                "This account's API key has no access to this game. Add it to the key's universe-places permission or turn off “Restrict by Experience”.",
+                            )
+                        },
+                    )
+                    else -> cloud.upload(universe, place, bytes, xml, publish)
+                }
+            }
             result.fold(
                 onSuccess = { uploaded ->
                     var version = uploaded
@@ -871,6 +957,13 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun cloudLogin() = runOnUiThread { this@MainActivity.cloudLogin() }
+
+        /** Adds an API key to the active sign-in (saving without publishing). */
+        @JavascriptInterface
+        fun cloudAttachKey(key: String) = runOnUiThread { this@MainActivity.cloudAttachKey(key.trim()) }
+
+        @JavascriptInterface
+        fun cloudDetachKey() = runOnUiThread { this@MainActivity.cloudDetachKey() }
 
         @JavascriptInterface
         fun cloudSwitch(id: String) = runOnUiThread { this@MainActivity.cloudSwitch(id) }

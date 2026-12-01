@@ -53,6 +53,14 @@ impl App {
             }
             return;
         }
+        if self.screen == Screen::Editor {
+            // The script may have been renamed or moved from its sheet.
+            if let (Some(document), Some(editor)) = (self.document.as_ref(), self.editor.as_ref()) {
+                if document.dom().get(editor.referent).is_some() {
+                    dom::set_html("ed-titles", &ui::editor_titles(document, editor.referent));
+                }
+            }
+        }
         if self.screen == Screen::Doc {
             self.remember_scroll();
             let overlay = self.overlay;

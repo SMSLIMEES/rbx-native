@@ -10,8 +10,8 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.zip.GZIPInputStream
 
-/** A failure worth showing the user as is (already in Russian). */
-class CloudError(message: String) : Exception(message)
+/** A failure worth showing the user as is; [code] is Roblox's HTTP status, if any. */
+class CloudError(message: String, val code: Int = 0) : Exception(message)
 
 /**
  * Roblox's web APIs, as far as the app needs them. Blocking: call off the
@@ -213,6 +213,33 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         return (0 until data.length()).mapNotNull { data.optJSONObject(it)?.opt("id")?.toString() }
     }
 
+    /**
+     * Public games of the groups where the user has a role above a plain
+     * member — the groups whose games an unrestricted key may write to.
+     * Roblox gives a key no list of games, so private ones can't be found
+     * this way.
+     */
+    fun groupGames(userId: String): List<String> {
+        if (userId.isEmpty()) return emptyList()
+        val roles = runCatching {
+            request("GET", "https://groups.roblox.com/v1/users/$userId/groups/roles", auth = false)
+        }.getOrNull()?.takeIf { it.code == 200 }?.json()?.optJSONArray("data") ?: return emptyList()
+        val groups = (0 until roles.length()).mapNotNull { index ->
+            val entry = roles.optJSONObject(index) ?: return@mapNotNull null
+            val rank = entry.optJSONObject("role")?.optInt("rank", 0) ?: 0
+            entry.optJSONObject("group")?.opt("id")?.toString()?.takeIf { rank > 1 }
+        }.take(MAX_GROUPS)
+        val ids = mutableListOf<String>()
+        for (group in groups) {
+            val response = runCatching {
+                request("GET", "https://games.roblox.com/v2/groups/$group/games?accessFilter=Public&limit=50&sortOrder=Asc", auth = false)
+            }.getOrNull()?.takeIf { it.code == 200 } ?: continue
+            val data = response.json().optJSONArray("data") ?: continue
+            for (index in 0 until data.length()) data.optJSONObject(index)?.opt("id")?.toString()?.let(ids::add)
+        }
+        return ids
+    }
+
     /** Names and places of [ids], in that order. Missing names stay empty. */
     fun universes(ids: List<String>): List<Universe> {
         if (ids.isEmpty()) return emptyList()
@@ -344,6 +371,7 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
                     429 -> L.t("Слишком много сохранений подряд. Подождите минуту и повторите.", "Too many saves in a row. Wait a minute and try again.")
                     else -> failure(response)
                 },
+                response.code,
             )
         }
         return response.json().optLong("versionNumber", 0)
@@ -526,6 +554,9 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
 
         /** Studio's limits for a version's name and notes. */
         const val MAX_TITLE = 50
+
+        /** How many groups an unrestricted key's game search looks into. */
+        const val MAX_GROUPS = 15
         const val MAX_DESCRIPTION = 1000
     }
 }

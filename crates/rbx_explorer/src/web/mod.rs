@@ -92,6 +92,12 @@ extern "C" {
     /// Makes account `id` the active one.
     #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudSwitch)]
     fn cloud_switch(id: &str);
+    /// Gives the active sign-in an API key of its own (saving without
+    /// publishing), or takes it away.
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudAttachKey)]
+    fn cloud_attach_key(key: &str);
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudDetachKey)]
+    fn cloud_detach_key();
     /// Fetches the games of group `id` (cookie accounts).
     #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudGroup)]
     fn cloud_group(id: &str);
@@ -166,6 +172,8 @@ struct App {
     pending_cloud: Option<cloudsave::Upload>,
     /// "Save as" / "publish as" in progress: picking the place.
     pick: Option<cloudsave::Pick>,
+    /// A key being added to the sign-in: say how it went once the host is done.
+    key_wait: bool,
     /// The autocomplete strip, while it shows: the suggestions, the caret
     /// they are for, and the chip Tab takes.
     completion: Option<(Completion, usize, usize)>,
@@ -258,6 +266,7 @@ pub fn start() {
         cloud_loading: None,
         pending_cloud: None,
         pick: None,
+        key_wait: false,
         completion: None,
         complete_on: dom::storage_get("complete").as_deref() != Some("off"),
         clipboard: None,
@@ -337,7 +346,7 @@ pub fn rbx_open_cloud(name: String, bytes: Vec<u8>, universe: String, place: Str
     with_app(|app| {
         app.cloud_loading = None;
         if app.open(&name, &bytes, false) {
-            let publish_only = app.cloud.is_cookie();
+            let publish_only = !app.cloud.can_save(&universe);
             app.cloud_target = Some(CloudTarget {
                 universe,
                 place,
@@ -387,7 +396,7 @@ pub fn rbx_cloud_changed() {
         if matches!(app.screen, Screen::Home | Screen::Cloud) && app.overlay != Overlay::Dialog {
             app.render();
         }
-        app.pick_cloud_changed();
+        app.cloud_changed_saves();
     });
 }
 
@@ -1054,7 +1063,7 @@ impl App {
             universe: universe.to_string(),
             place: place.to_string(),
             name: name.clone(),
-            publish_only: self.cloud.is_cookie(),
+            publish_only: !self.cloud.can_save(universe),
         });
         self.close_overlay();
         self.screen = Screen::Loading;
@@ -1871,6 +1880,22 @@ impl App {
             }
             "cloud-menu" => self.show_menu(&[
                 Some(("cloud-add", s::ADD, tr!("Открыть плейс по ID", "Open a place by ID"), "")),
+                self.cloud.is_cookie().then_some((
+                    "cloud-key-add",
+                    s::KEY,
+                    if self.cloud.has_key {
+                        tr!("Заменить API-ключ", "Replace the API key")
+                    } else {
+                        tr!("Добавить API-ключ", "Add an API key")
+                    },
+                    "",
+                )),
+                (self.cloud.is_cookie() && self.cloud.has_key).then_some((
+                    "cloud-key-remove",
+                    s::DELETE,
+                    tr!("Убрать API-ключ", "Remove the API key"),
+                    "",
+                )),
                 Some(("cloud-new-account", s::PERSON_ADD, tr!("Добавить аккаунт", "Add account"), "")),
                 Some(("cloud-dashboard", s::OPEN_IN_NEW, "Creator Dashboard", "")),
                 None,
@@ -1993,7 +2018,8 @@ impl App {
             "cloud-save" | "cloud-save-notes" | "cloud-notes-ok" | "cloud-publish"
             | "cloud-publish-ok" | "cloud-save-as" | "cloud-publish-as" | "cloud-pick"
             | "cloud-pick-back" | "cloud-pick-group" | "cloud-pick-id" | "cloud-pick-id-ok"
-            | "cloud-as-ok" => self.cloud_save_act(act, element),
+            | "cloud-as-ok" | "cloud-key-add" | "cloud-key-add-ok" | "cloud-key-remove"
+            | "cloud-key-remove-ok" => self.cloud_save_act(act, element),
             "recent" => {
                 if let Some(id) = element.get_attribute("data-id") {
                     open_recent(&id);
@@ -2643,6 +2669,10 @@ impl App {
             }
             "cloud-place" if name == "Enter" => {
                 self.add_place();
+                true
+            }
+            "attach-key" if name == "Enter" => {
+                self.act_by_name("cloud-key-add-ok");
                 true
             }
             "pick-place" if name == "Enter" => {

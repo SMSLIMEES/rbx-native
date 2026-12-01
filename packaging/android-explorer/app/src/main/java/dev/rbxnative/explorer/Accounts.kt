@@ -9,7 +9,9 @@ import java.util.UUID
  * The Roblox accounts on this phone. Each is an Open Cloud API key
  * ([KIND_KEY]) or a signed-in session's `.ROBLOSECURITY` cookie
  * ([KIND_COOKIE]), plus what the app last learned about it (`summary`)
- * and the games the user added by hand (`extra`).
+ * and the games the user added by hand (`extra`). A sign-in may carry an
+ * API key as well (`key`), so one account both sees everything and can
+ * save without publishing.
  *
  * The whole list is one secret in a [KeyVault], so the cookies and keys
  * are never on disk in the clear. Which account is active is a plain
@@ -24,8 +26,23 @@ class Accounts(context: Context) {
         val secret: String,
         var summary: JSONObject = JSONObject(),
         val extra: MutableList<String> = mutableListOf(),
+        /**
+         * A sign-in's own API key, for what only a key can do: save a
+         * place without publishing it. Empty when none was added.
+         */
+        var key: String = "",
+        /** What [key] may do: `name`, `all`, `universes`. */
+        var keyInfo: JSONObject = JSONObject(),
     ) {
         val isCookie get() = kind == KIND_COOKIE
+
+        /** Whether [key] may write to universe [id]. */
+        fun keyCovers(id: String): Boolean {
+            if (key.isEmpty()) return false
+            if (keyInfo.optBoolean("all")) return true
+            val list = keyInfo.optJSONArray("universes") ?: return false
+            return (0 until list.length()).any { list.optString(it) == id }
+        }
 
         /** "Builder (@builderman)" for the account menu. */
         fun label(): String {
@@ -48,6 +65,8 @@ class Accounts(context: Context) {
             .put("secret", secret)
             .put("summary", summary)
             .put("extra", JSONArray(extra))
+            .put("key", key)
+            .put("keyInfo", keyInfo)
 
         companion object {
             fun fromJson(json: JSONObject): Account? {
@@ -60,6 +79,8 @@ class Accounts(context: Context) {
                     secret = secret,
                     summary = json.optJSONObject("summary") ?: JSONObject(),
                     extra = (0 until extra.length()).map { extra.optString(it) }.filter { it.isNotEmpty() }.toMutableList(),
+                    key = json.optString("key"),
+                    keyInfo = json.optJSONObject("keyInfo") ?: JSONObject(),
                 )
             }
         }
@@ -107,7 +128,11 @@ class Accounts(context: Context) {
         val list = all()
         val userId = summary.optJSONObject("user")?.optString("id").orEmpty()
         val old = list.firstOrNull { it.kind == kind && userId.isNotEmpty() && it.userId() == userId }
-        val account = Account(old?.id ?: UUID.randomUUID().toString(), kind, secret, summary, old?.extra ?: mutableListOf())
+        // Signing in again keeps the games added by hand and the API key.
+        val account = Account(
+            old?.id ?: UUID.randomUUID().toString(), kind, secret, summary, old?.extra ?: mutableListOf(),
+            old?.key.orEmpty(), old?.keyInfo ?: JSONObject(),
+        )
         if (old != null) list[list.indexOf(old)] = account else list += account
         save()
         setActive(account.id)

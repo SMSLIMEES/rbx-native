@@ -156,6 +156,9 @@ window.rbxHost = {
   cloudConnectCookie(cookie) { android?.cloudConnectCookie?.(cookie); },
   cloudSwitch(id) { android?.cloudSwitch?.(id); },
   cloudGroup(id) { android?.cloudGroup?.(id); },
+  // A sign-in's own API key, for saving without publishing.
+  cloudAttachKey(key) { android?.cloudAttachKey?.(key); },
+  cloudDetachKey() { android?.cloudDetachKey?.(); },
   // `title`/`notes`: the new version's name and notes, when not empty.
   cloudUpload(universe, place, view, xml, publish, title, notes) {
     if (!android) return;
