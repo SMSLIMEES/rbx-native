@@ -25,7 +25,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, KeyboardEvent, MouseEvent};
 
 use crate::cloud::{place_file_name, place_id_from, CloudState, CloudTarget, CloudView, Section};
-use crate::complete::{api::Api, complete_in, Completion, World};
+use crate::complete::{api::Api, complete_with, Completion, World};
 use crate::document::{script_kind, Document, Format, ScriptKind};
 use crate::explorer::{all_scripts, path_names, Explorer};
 use crate::history::History;
@@ -221,6 +221,8 @@ struct App {
     bottom: Option<crate::desk_ui::Bottom>,
     /// The square colour picker, while open.
     picker: Option<picker::Picker>,
+    /// Whether the suggestion strip may be scrolled off its first chip.
+    suggest_scrolled: bool,
 }
 
 thread_local! {
@@ -298,6 +300,7 @@ pub fn start() {
         style: crate::settings::Style::from_key(&dom::storage_get("style").unwrap_or_default()),
         luau: luau::Luau::new(),
         picker: None,
+        suggest_scrolled: false,
         bottom: crate::desk_ui::Bottom::from_key(
             &dom::storage_get("bottom").unwrap_or_else(|| "problems".to_string()),
         ),
@@ -515,6 +518,13 @@ fn install_listeners() {
         with_app(|app| app.on_input(&id));
     });
 
+    // The app went to the background or came back: no type checks for a
+    // page nobody sees.
+    listen(&document, "visibilitychange", false, |_| {
+        let hidden = dom::document().hidden();
+        with_app(|app| app.luau_visibility(hidden));
+    });
+
     // The colour picker's square and hue bar: pointer events, for a
     // finger and a mouse alike.
     listen(&document, "pointerdown", false, |event| {
@@ -672,6 +682,7 @@ fn install_listeners() {
             app.drawn_rows = (usize::MAX, 0);
             app.draw_tree();
             if let Some(editor) = app.editor.as_mut() {
+                editor.view_moved();
                 editor.draw(true);
                 editor.reveal_caret();
             }
@@ -1182,6 +1193,10 @@ impl App {
         self.views.clear();
         self.renaming = None;
         self.scripts.clear();
+        // The checker's picture of the place (its types can run to
+        // megabytes), its findings and the texts it was asked about.
+        self.luau_new_document();
+        self.completion = None;
         self.explorer = Explorer::default();
         self.screen = if from_cloud {
             Screen::Cloud
@@ -1626,16 +1641,29 @@ impl App {
                 dom: document.dom(),
                 script: Some(editor.referent),
             };
-            let completion = complete_in(&editor.text, caret, class, Api::shared(), Some(world))?;
+            let completion = complete_with(
+                &editor.text,
+                caret,
+                class,
+                Api::shared(),
+                Some(world),
+                Some(editor.line_state_at(caret)),
+            )?;
             Some((completion, caret))
         })();
         match found {
             Some((completion, caret)) => {
                 dom::set_html("suggest", &ui::suggestions(&completion, 0));
                 dom::set_hidden("suggest", false);
-                if let Some(strip) = dom::html_by_id("suggest") {
-                    strip.set_scroll_left(0);
-                    strip.set_scroll_top(0);
+                // Back to the first chip, only if the strip was scrolled:
+                // setting a scroll position makes the browser lay out the
+                // page there and then, the whole script's textarea included,
+                // on every key.
+                if std::mem::take(&mut self.suggest_scrolled) {
+                    if let Some(strip) = dom::html_by_id("suggest") {
+                        strip.set_scroll_left(0);
+                        strip.set_scroll_top(0);
+                    }
                 }
                 self.completion = Some((completion, caret, 0));
                 if self.desktop {
@@ -1648,6 +1676,7 @@ impl App {
 
     fn hide_completion(&mut self) {
         if self.completion.take().is_some() {
+            self.suggest_scrolled = false;
             dom::set_hidden("suggest", true);
             dom::set_html("suggest", "");
         }
@@ -1731,6 +1760,7 @@ impl App {
             let _ = input.focus();
             input.select();
         }
+        editor.view_moved();
         editor.draw(true);
         self.update_editor_buttons();
     }
@@ -1739,6 +1769,7 @@ impl App {
         if let Some(editor) = self.editor.as_mut() {
             editor.close_find();
             dom::set_hidden("find", true);
+            editor.view_moved();
             editor.draw(true);
         }
         self.update_editor_buttons();
@@ -2876,12 +2907,14 @@ impl App {
                 let scrolled = dom::html_by_id("tree").is_some_and(|tree| tree.scroll_top() > 0);
                 dom::toggle_class("toolbar", "scrolled", scrolled);
             }
+            "suggest" => self.suggest_scrolled = true,
             "slist" => {
                 let scrolled = dom::html_by_id("slist").is_some_and(|list| list.scroll_top() > 0);
                 dom::toggle_class("toolbar", "scrolled", scrolled);
             }
             "code" => {
                 if let Some(editor) = self.editor.as_mut() {
+                    editor.view_moved();
                     editor.draw(false);
                 }
             }

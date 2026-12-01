@@ -83,6 +83,26 @@ let app = null;
 let worker = null;
 let starting = false;
 let stylua = null;
+// One check at a time in the worker: a slow phone checking a long script
+// could otherwise fall behind the typing, with checks queueing up and the
+// CPU never resting. While one runs, only the newest request waits; the
+// older ones' answers would be dropped anyway (the page keeps the newest).
+let checking = false;
+let nextCheck = null;
+
+function sendCheck(m) {
+  checking = true;
+  worker.postMessage(m);
+}
+
+function checkDone() {
+  checking = false;
+  if (nextCheck && worker) {
+    const m = nextCheck;
+    nextCheck = null;
+    sendCheck(m);
+  }
+}
 
 async function bytes(name) {
   const response = await fetch(new URL(name, BASE));
@@ -106,11 +126,17 @@ function start() {
     worker.onmessage = (event) => {
       const m = event.data;
       if (m.type === "ready") app.rbx_luau_status("ready", m.known + "\n" + m.ms);
-      else if (m.type === "result") app.rbx_luau_result(m.seq, m.diagnostics);
+      else if (m.type === "result") {
+        checkDone();
+        app.rbx_luau_result(m.seq, m.diagnostics);
+      }
       else if (m.type === "place") app.rbx_luau_status("place", String(m.generation));
       else if (m.type === "error") {
         if (m.what === "init") fail(m.message);
-        else app.rbx_luau_status("error", m.what + ": " + m.message);
+        else {
+          if (m.what === "check") checkDone();
+          app.rbx_luau_status("error", m.what + ": " + m.message);
+        }
       }
     };
     worker.onerror = (event) => fail(event.message || "worker error");
@@ -122,6 +148,8 @@ function fail(message) {
   starting = false;
   worker?.terminate();
   worker = null;
+  checking = false;
+  nextCheck = null;
   app.rbx_luau_status("failed", message);
 }
 
@@ -156,13 +184,16 @@ export function install(host, appModule) {
       if (!worker) return false;
       const m = JSON.parse(request);
       m.type = "check";
-      worker.postMessage(m);
+      if (checking) nextCheck = m;
+      else sendCheck(m);
       return true;
     },
     luauStop() {
       worker?.terminate();
       worker = null;
       starting = false;
+      checking = false;
+      nextCheck = null;
     },
     luauFormat(seq, source) {
       format(seq, source);

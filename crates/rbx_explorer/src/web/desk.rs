@@ -697,6 +697,7 @@ impl App {
                 self.end_gesture();
                 // The editor's lines in view depend on its width.
                 if let Some(editor) = self.editor.as_mut() {
+                    editor.view_moved();
                     editor.draw(true);
                 }
             }

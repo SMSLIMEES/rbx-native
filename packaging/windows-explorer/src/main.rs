@@ -120,6 +120,8 @@ struct Host {
     /// page is ready.
     startup: Option<PathBuf>,
     english: bool,
+    /// The window is minimised, and WebView2 was told the page is hidden.
+    hidden: bool,
 }
 
 fn main() {
@@ -157,6 +159,7 @@ fn main() {
         recents_file,
         startup: std::env::args_os().nth(1).map(PathBuf::from),
         english,
+        hidden: false,
     };
 
     // WebView2 keeps the page's storage (settings, theme) here.
@@ -212,6 +215,13 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => *control_flow = ControlFlow::Exit,
+            // Minimised: WebView2 hides the page (it pauses its animations
+            // and timers, and the page skips type checks), as a browser
+            // does for a background tab.
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => host.follow_minimised(),
             Event::UserEvent(UserEvent::Ipc(message)) => host.handle(&message),
             Event::UserEvent(UserEvent::Drop(path)) => host.open_path(&path),
             _ => {}
@@ -242,8 +252,14 @@ fn serve(doc: &Arc<Mutex<Vec<u8>>>, request: &Request<Vec<u8>>) -> Response<Cow<
         "/pkg/luau/roblox.d.luau" => (Cow::Borrowed(LUAU_DEFS), "text/plain; charset=utf-8"),
         "/pkg/luau/stylua.js" => (Cow::Borrowed(STYLUA_GLUE), "text/javascript; charset=utf-8"),
         "/pkg/luau/stylua_lib_bg.wasm" => (Cow::Borrowed(STYLUA_WASM), "application/wasm"),
+        // Handed over, not copied: the page asks once per file and keeps
+        // what it parsed, so the exe needn't hold a second copy.
         "/doc/current" => (
-            Cow::Owned(doc.lock().map(|bytes| bytes.clone()).unwrap_or_default()),
+            Cow::Owned(
+                doc.lock()
+                    .map(|mut bytes| std::mem::take(&mut *bytes))
+                    .unwrap_or_default(),
+            ),
             "application/octet-stream",
         ),
         _ => {
@@ -275,12 +291,26 @@ impl Host {
         }
     }
 
+    fn follow_minimised(&mut self) {
+        let minimised = self.window.is_minimized();
+        if minimised != self.hidden {
+            self.hidden = minimised;
+            if let Some(webview) = &self.webview {
+                let _ = webview.set_visible(!minimised);
+            }
+        }
+    }
+
     fn handle(&mut self, message: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(message) else {
+        let Ok(mut value) = serde_json::from_str::<Value>(message) else {
             return;
         };
+        // Taken, not cloned: a save chunk is a large string.
+        let args = match value.get_mut("args").map(Value::take) {
+            Some(Value::Array(args)) => args,
+            _ => Vec::new(),
+        };
         let cmd = value["cmd"].as_str().unwrap_or_default();
-        let args = value["args"].as_array().cloned().unwrap_or_default();
         let text = |index: usize| {
             args.get(index)
                 .and_then(Value::as_str)
@@ -333,9 +363,9 @@ impl Host {
             }
             "saveBegin" => self.staged.clear(),
             "saveChunk" => {
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text(0)) {
-                    self.staged.extend_from_slice(&bytes);
-                }
+                let chunk = args.first().and_then(Value::as_str).unwrap_or_default();
+                let _ =
+                    base64::engine::general_purpose::STANDARD.decode_vec(chunk, &mut self.staged);
             }
             "saveCommit" => self.save(&text(0), flag(1)),
             "setBars" => {
@@ -407,9 +437,6 @@ impl Host {
         match std::fs::write(&target, &bytes) {
             Ok(()) => {
                 let saved = file_name(&target);
-                if let Ok(mut doc) = self.doc.lock() {
-                    *doc = bytes.clone();
-                }
                 self.path = Some(target.clone());
                 self.window.set_title(&format!("{saved} — {TITLE}"));
                 self.remember(&target, &saved, bytes.len());

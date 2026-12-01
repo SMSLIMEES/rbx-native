@@ -16,7 +16,9 @@
 
 pub mod api;
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 
 use rbx_dom::{Ref, WeakDom};
 
@@ -117,6 +119,20 @@ pub fn complete_in(
     api: &Api,
     world: Option<World<'_>>,
 ) -> Option<Completion> {
+    complete_with(text, caret, script_class, api, world, None)
+}
+
+/// [`complete_in`] for a caller that keeps the lexer's state at the start
+/// of the caret's line (the editor does, per line): runs on every key, so
+/// it must not lex the whole script to find out what the caret is in.
+pub fn complete_with(
+    text: &str,
+    caret: usize,
+    script_class: &str,
+    api: &Api,
+    world: Option<World<'_>>,
+    line_state: Option<State>,
+) -> Option<Completion> {
     if caret > text.len() || !text.is_char_boundary(caret) {
         return None;
     }
@@ -133,13 +149,17 @@ pub fn complete_in(
     if prefix.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
+    let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
+    let line_state = line_state.unwrap_or_else(|| state_at_line(text, line_start));
     let context = Context {
         text,
         api,
         script_class,
         world,
+        line_start,
+        line_state,
     };
-    let candidates = match lexical_place(text, start) {
+    let candidates = match lexical_place(text, start, line_start, line_state) {
         Place::Comment => return None,
         Place::String { quote, open } => {
             let list = context.string_candidates(open)?;
@@ -210,14 +230,19 @@ enum Place {
     },
 }
 
-fn lexical_place(text: &str, at: usize) -> Place {
-    let line_start = text[..at].rfind('\n').map_or(0, |index| index + 1);
+/// The lexer's state at `line_start` (long strings and comments), the slow
+/// way: lexing everything before it.
+fn state_at_line(text: &str, line_start: usize) -> State {
     let line_index = text[..line_start].matches('\n').count();
-    // The lexer state at the line's start (long strings and comments).
-    let state = line_states(&text[..line_start])
+    line_states(&text[..line_start])
         .get(line_index)
         .copied()
-        .unwrap_or(State::Code);
+        .unwrap_or(State::Code)
+}
+
+/// What `at` is in; `line_start` is its line's start, where the lexer is
+/// in `state`.
+fn lexical_place(text: &str, at: usize, line_start: usize, state: State) -> Place {
     let line = &text[line_start..at];
     let mut last: Option<(Token, usize, usize)> = None;
     let mut offset = 0;
@@ -394,6 +419,33 @@ struct Context<'a> {
     api: &'a Api,
     script_class: &'a str,
     world: Option<World<'a>>,
+    /// Where the caret's line starts, and the lexer's state there.
+    line_start: usize,
+    line_state: State,
+}
+
+/// The names the script uses outside the caret's line (see
+/// [`Context::each_word`]), kept between keys: typing changes that one line,
+/// and lexing a long script on every key to collect them again heats a
+/// phone up.
+struct WordIndex {
+    /// What the rest of the script was: its text before and after the
+    /// caret's line, and the lexer's state after that line.
+    key: (u64, u64, usize, State),
+    /// Names longer than a letter, and how many times each is used.
+    words: HashMap<String, usize>,
+    /// Capitalised names written after a `.`.
+    after_dot: BTreeSet<String>,
+}
+
+thread_local! {
+    static WORD_INDEX: RefCell<Option<WordIndex>> = const { RefCell::new(None) };
+}
+
+fn hash_of(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Context<'_> {
@@ -1178,7 +1230,8 @@ impl Context<'_> {
     /// word being typed (`start..end`).
     fn words(&self, start: usize, end: usize) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        self.each_word(|word, at, _| {
+        self.with_index(|index| out.extend(index.words.keys().cloned()));
+        self.each_word_on_caret_line(|word, at, _| {
             if (at + word.len() < start || at > end) && word.len() > 1 {
                 out.insert(word.to_string());
             }
@@ -1189,7 +1242,8 @@ impl Context<'_> {
     /// Names the script writes after a `.` (`.Character`, `.Humanoid`).
     fn words_after_dot(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        self.each_word(|word, _, after_dot| {
+        self.with_index(|index| out.extend(index.after_dot.iter().cloned()));
+        self.each_word_on_caret_line(|word, _, after_dot| {
             if after_dot && word.as_bytes()[0].is_ascii_uppercase() {
                 out.insert(word.to_string());
             }
@@ -1197,32 +1251,95 @@ impl Context<'_> {
         out
     }
 
-    fn each_word(&self, mut visit: impl FnMut(&str, usize, bool)) {
-        let mut state = State::Code;
-        let mut line_start = 0;
-        for line in self.text.split('\n') {
-            let mut offset = 0;
-            let mut previous: Option<u8> = None;
-            state = lex_line(line, state, &mut |class, token| {
-                let first = token.as_bytes().first().copied();
-                let word = matches!(
-                    class,
-                    Token::Text | Token::Function | Token::Builtin | Token::Type
-                ) && first
-                    .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-                    && token.bytes().all(is_ident);
-                if word {
-                    visit(token, line_start + offset, previous == Some(b'.'));
-                }
-                if let Some(last) = token.trim_end().bytes().last() {
-                    if !token.trim().is_empty() {
-                        previous = Some(last);
+    /// Where the caret's line ends (its `\n`, or the end of the text).
+    fn line_end(&self) -> usize {
+        self.text[self.line_start..]
+            .find('\n')
+            .map_or(self.text.len(), |index| self.line_start + index)
+    }
+
+    /// The words of the caret's line, as [`each_word`] gives them.
+    fn each_word_on_caret_line(&self, visit: impl FnMut(&str, usize, bool)) {
+        let line = &self.text[self.line_start..self.line_end()];
+        each_word(line, self.line_state, self.line_start, visit);
+    }
+
+    /// Calls `visit` with the index of the words outside the caret's line,
+    /// building it if the rest of the script changed since the last time.
+    fn with_index(&self, visit: impl FnOnce(&WordIndex)) {
+        let line_end = self.line_end();
+        let after_line = {
+            let line = &self.text[self.line_start..line_end];
+            lex_line(line, self.line_state, &mut |_, _| {})
+        };
+        let before = &self.text[..self.line_start];
+        let rest = self.text.get(line_end + 1..).unwrap_or("");
+        let key = (
+            hash_of(before),
+            hash_of(rest),
+            self.text.len() - (line_end - self.line_start),
+            after_line,
+        );
+        WORD_INDEX.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            if cell.as_ref().is_none_or(|index| index.key != key) {
+                let mut words: HashMap<String, usize> = HashMap::new();
+                let mut after_dot = BTreeSet::new();
+                let mut add = |word: &str, _: usize, dotted: bool| {
+                    if word.len() > 1 {
+                        *words.entry(word.to_string()).or_default() += 1;
                     }
+                    if dotted && word.as_bytes()[0].is_ascii_uppercase() {
+                        after_dot.insert(word.to_string());
+                    }
+                };
+                // The lines before end where the caret's line starts, so
+                // their last line's state is the caret line's own.
+                if !before.is_empty() {
+                    each_word(&before[..before.len() - 1], State::Code, 0, &mut add);
                 }
-                offset += token.len();
-            });
-            line_start += line.len() + 1;
-        }
+                if line_end < self.text.len() {
+                    each_word(rest, after_line, line_end + 1, &mut add);
+                }
+                *cell = Some(WordIndex {
+                    key,
+                    words,
+                    after_dot,
+                });
+            }
+            if let Some(index) = cell.as_ref() {
+                visit(index);
+            }
+        });
+    }
+}
+
+/// Calls `visit(word, offset, after_a_dot)` for each name in `text` (lines,
+/// the first starting in lexer state `state`), outside strings and
+/// comments; `base` is added to the offsets.
+fn each_word(text: &str, mut state: State, base: usize, mut visit: impl FnMut(&str, usize, bool)) {
+    let mut line_start = base;
+    for line in text.split('\n') {
+        let mut offset = 0;
+        let mut previous: Option<u8> = None;
+        state = lex_line(line, state, &mut |class, token| {
+            let first = token.as_bytes().first().copied();
+            let word = matches!(
+                class,
+                Token::Text | Token::Function | Token::Builtin | Token::Type
+            ) && first.is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                && token.bytes().all(is_ident);
+            if word {
+                visit(token, line_start + offset, previous == Some(b'.'));
+            }
+            if let Some(last) = token.trim_end().bytes().last() {
+                if !token.trim().is_empty() {
+                    previous = Some(last);
+                }
+            }
+            offset += token.len();
+        });
+        line_start += line.len() + 1;
     }
 }
 

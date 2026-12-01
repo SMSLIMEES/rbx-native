@@ -89,6 +89,9 @@ pub struct History {
 const MERGE_WINDOW_MS: f64 = 1200.0;
 /// Steps kept per script.
 const LIMIT: usize = 500;
+/// Text the steps of one script may hold, in bytes: formatting or
+/// "replace all" in a long script stores all of it twice per step.
+const BYTE_LIMIT: usize = 8 << 20;
 
 impl History {
     /// Records `edit`, made at `now_ms`, merging it into the last step when
@@ -108,9 +111,17 @@ impl History {
                 return;
             }
         }
+        let big = edit.removed.len() + edit.inserted.len() > 64 << 10;
         self.undo.push((edit, now_ms));
         if self.undo.len() > LIMIT {
             self.undo.remove(0);
+        }
+        if big {
+            let size = |edit: &Edit| edit.removed.len() + edit.inserted.len();
+            let mut total: usize = self.undo.iter().map(|(edit, _)| size(edit)).sum();
+            while total > BYTE_LIMIT && self.undo.len() > 1 {
+                total -= size(&self.undo.remove(0).0);
+            }
         }
     }
 
@@ -151,6 +162,25 @@ mod tests {
         text.insert_str(at, typed);
         let edit = Edit::between(&old, text, (at, at), (at + typed.len(), at + typed.len()));
         history.record(edit.unwrap(), now);
+    }
+
+    #[test]
+    fn huge_steps_are_capped_by_size() {
+        let mut history = History::default();
+        let big = "x".repeat(3 << 20);
+        let mut text = String::new();
+        for step in 0..6 {
+            let old = std::mem::take(&mut text);
+            text = format!("{step}{big}");
+            let edit = Edit::between(&old, &text, (0, 0), (0, 0)).unwrap();
+            history.record(edit, f64::NEG_INFINITY);
+        }
+        let held: usize = history
+            .undo
+            .iter()
+            .map(|(edit, _)| edit.removed.len() + edit.inserted.len())
+            .sum();
+        assert!(held <= BYTE_LIMIT && history.can_undo(), "{held}");
     }
 
     #[test]

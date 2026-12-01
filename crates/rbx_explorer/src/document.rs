@@ -323,12 +323,26 @@ impl Document {
 
     /// Writes a script's `Source`. Returns whether the stored text changed.
     pub fn set_source(&mut self, referent: Ref, text: &str) -> bool {
-        let Some(current) = self.source(referent) else {
-            return false;
+        // Called on every key: compare in place, and copy the old text only
+        // the first time (to know what "unedited" is).
+        let same = match self.dom.get(referent) {
+            Some(instance) => match instance.properties().get("Source") {
+                Some(Variant::String(current)) => current == text,
+                Some(Variant::Unknown { raw, .. }) => raw.as_slice() == text.as_bytes(),
+                Some(_) => return false,
+                None if is_script_class(instance.class()) => text.is_empty(),
+                None => return false,
+            },
+            None => return false,
         };
-        if current == text {
+        if same {
             return false;
         }
+        let current = if self.originals.contains_key(&referent) {
+            None
+        } else {
+            self.source(referent)
+        };
         if self
             .dom
             .set_property(referent, "Source", Variant::String(text.to_string()))
@@ -343,7 +357,9 @@ impl Document {
             }
             Some(_) => {}
             None => {
-                self.originals.insert(referent, current);
+                if let Some(current) = current {
+                    self.originals.insert(referent, current);
+                }
             }
         }
         true

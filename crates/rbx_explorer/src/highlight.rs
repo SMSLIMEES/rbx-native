@@ -7,7 +7,7 @@
 //! is produced), and [`render_line`] turns just the visible lines into spans.
 
 /// What the lexer is inside of at the start of a line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum State {
     #[default]
     Code,
@@ -484,6 +484,49 @@ pub fn line_states(text: &str) -> Vec<State> {
     states
 }
 
+/// [`line_states`] after an edit, without lexing the whole text again:
+/// `old` are the states before it, lines `first..=last` (of `starts`, the
+/// new text's line starts) are what it touched, and the text gained
+/// `delta` lines. Lexing stops as soon as a line starts in the state it
+/// started in before. Returns the states and the line from which they are
+/// the old ones again (everything before it may have changed colour).
+pub fn relex_states(
+    text: &str,
+    starts: &[usize],
+    old: &[State],
+    first: usize,
+    last: usize,
+    delta: isize,
+) -> (Vec<State>, usize) {
+    let lines = starts.len();
+    let first = first
+        .min(old.len().saturating_sub(1))
+        .min(lines.saturating_sub(1));
+    let mut states = Vec::with_capacity(lines);
+    states.extend_from_slice(&old[..first]);
+    let mut state = old.get(first).copied().unwrap_or_default();
+    let mut sink = |_: Class, _: &str| {};
+    for line in first..lines {
+        states.push(state);
+        if line > last {
+            let before = line as isize - delta;
+            if before >= 0 && old.get(before as usize) == Some(&state) {
+                states.extend_from_slice(&old[before as usize + 1..]);
+                if states.len() == lines {
+                    return (states, line);
+                }
+                // Not what the edit said (it can't happen): start over.
+                return (line_states(text), lines);
+            }
+        }
+        let end = starts
+            .get(line + 1)
+            .map_or(text.len(), |next| next.saturating_sub(1));
+        state = lex_line(&text[starts[line]..end.max(starts[line])], state, &mut sink);
+    }
+    (states, lines)
+}
+
 /// Appends `text` to `out` with the three characters HTML cares about in
 /// element content escaped (and `"` for attributes).
 pub fn push_escaped(out: &mut String, text: &str) {
@@ -515,6 +558,28 @@ pub fn render_line(line: &str, state: State, out: &mut String) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relexing_matches_lexing_everything() {
+        let cases: &[(&str, &str)] = &[
+            ("local a = 1\nprint(a)\n", "local ab = 1\nprint(a)\n"),
+            ("a\nb\nc\nd", "a\n--[[ b\nc\nd"),
+            ("a\n--[[ b\nc ]]\nd", "a\n-- b\nc ]]\nd"),
+            ("x = [[\none\n]]\ny", "x = [[\none\n\n]]\ny"),
+            ("one\ntwo\nthree", "one\nthree"),
+            ("", "--[==[\n"),
+            ("a\nb", "a\nb\n"),
+            ("привет\nа", "привет\nб"),
+        ];
+        for (old, new) in cases {
+            let (first, last_old, delta) = crate::typecheck::changed_lines(old, new);
+            let last = (last_old as isize + delta) as usize;
+            let starts = crate::textops::line_starts(new);
+            let (states, from) = relex_states(new, &starts, &line_states(old), first, last, delta);
+            assert_eq!(states, line_states(new), "{old:?} -> {new:?}");
+            assert!(from <= starts.len());
+        }
+    }
 
     fn pieces(line: &str, state: State) -> (Vec<(Class, String)>, State) {
         let mut out = Vec::new();

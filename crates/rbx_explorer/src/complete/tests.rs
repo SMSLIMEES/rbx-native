@@ -286,3 +286,41 @@ fn objects_of_the_place() {
     // Unknown children fall back to Instance members.
     assert!(world_has("workspace.Nope.|", "Parent"));
 }
+
+#[test]
+fn the_word_index_follows_every_line() {
+    // Typing on one line reuses the index of the others ...
+    assert!(has("local alpha = 1\nlocal beta = 2\nal|", "alpha"));
+    assert!(has("local alpha = 1\nlocal beta = 2\nalp|", "alpha"));
+    // ... and drops it when another line changes.
+    assert!(!has("local gamma = 1\nlocal beta = 2\nal|", "alpha"));
+    assert!(has("local gamma = 1\nlocal beta = 2\nga|", "gamma"));
+    // Lines after the caret, and what the caret's line does to them.
+    assert!(has("be|\nlocal beta = 2", "beta"));
+    assert!(!has("--[[ be|\nlocal beta = 2\n]]", "beta"));
+    // Names in a long comment are not names.
+    assert!(!has(
+        "--[[\nlocal hidden = 1\n]]\nlocal shown = 1\nhi|",
+        "hidden"
+    ));
+    assert!(has(
+        "--[[\nlocal hidden = 1\n]]\nlocal shown = 1\nsh|",
+        "shown"
+    ));
+    // The word being typed is not suggested to itself, but the same name
+    // elsewhere is.
+    assert!(!has("local x = 1\nzeta|", "zeta"));
+    assert!(has("local zeta = 1\nzet|", "zeta"));
+}
+
+#[test]
+fn the_editor_s_line_state_gives_the_same_answer() {
+    let text = "--[[\nlocal hidden = 1\n]]\nlocal shown = 1\nprint(\"sh\nsh";
+    for caret in [text.len(), text.len() - 3] {
+        let line_start = text[..caret].rfind('\n').map_or(0, |index| index + 1);
+        let state = state_at_line(text, line_start);
+        let slow = complete_in(text, caret, "Script", Api::shared(), None);
+        let fast = complete_with(text, caret, "Script", Api::shared(), None, Some(state));
+        assert_eq!(slow, fast);
+    }
+}

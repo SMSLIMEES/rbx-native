@@ -39,8 +39,22 @@ pub(super) enum Status {
     Failed(String),
 }
 
-/// How long to wait after a key press before checking.
+/// How long to wait after a key press before checking: a check is real
+/// work (the worker runs Luau's analysis), so not after every word, and
+/// longer on a phone, which types slower and runs warmer.
 const CHECK_DELAY: i32 = 450;
+const CHECK_DELAY_PHONE: i32 = 1000;
+/// When a worker is started afresh: Luau can't forget a definitions file,
+/// so each place-type generation stays in its memory. But starting one
+/// reads Roblox's whole API again, seconds of a phone's CPU: only when the
+/// old generations add up to something (a small place's types are a few
+/// kilobytes), or there are very many.
+const GENERATIONS_PER_WORKER: u32 = 12;
+const DEFS_BYTES_PER_WORKER: usize = 2 << 20;
+const MAX_DEFS_BYTES_PER_WORKER: usize = 16 << 20;
+/// How long after typing stops to check at most, however slow checks are.
+const CHECK_DELAY_MAX: f64 = 3000.0;
+const CHECK_DELAY_MAX_PHONE: f64 = 5000.0;
 /// Lines the Output panel keeps.
 const LOG_LIMIT: usize = 300;
 
@@ -58,7 +72,23 @@ pub(super) struct Luau {
     seq: u32,
     /// Checks under way: the script and the text checked.
     pending: HashMap<u32, (Ref, String)>,
-    timer: Option<i32>,
+    /// When the next check is due (`dom::now_ms`) and whether a timer runs.
+    due: f64,
+    timer: bool,
+    /// The last request sent (a hash), to send nothing new for nothing.
+    last_request: Option<u64>,
+    /// Place-type generations the running worker has been given, and their
+    /// size.
+    worker_generations: u32,
+    worker_defs_bytes: usize,
+    /// The last check sent: its number and when (`dom::now_ms`).
+    sent: Option<(u32, f64)>,
+    /// How long checks take, smoothed (ms): a long script on a slow phone
+    /// can take seconds, and checking again as soon as typing pauses would
+    /// keep its CPU busy all the time.
+    check_ms: f64,
+    /// A check came due while the page was hidden.
+    check_when_shown: bool,
     /// What the checker found, per script.
     pub diags: HashMap<Ref, Vec<Diag>>,
     /// The mode of each checked script (`strict`…).
@@ -82,7 +112,14 @@ impl Luau {
             generation: 0,
             seq: 0,
             pending: HashMap::new(),
-            timer: None,
+            due: 0.0,
+            timer: false,
+            last_request: None,
+            worker_generations: 0,
+            worker_defs_bytes: 0,
+            sent: None,
+            check_ms: 0.0,
+            check_when_shown: false,
             diags: HashMap::new(),
             modes: HashMap::new(),
             format: None,
@@ -90,6 +127,13 @@ impl Luau {
             tip: None,
         }
     }
+}
+
+/// One wake-up of the check timer.
+fn arm_check(delay: i32) {
+    dom::timeout(delay, || {
+        with_app(|app| app.check_timer_fired());
+    });
 }
 
 fn clock() -> String {
@@ -144,6 +188,9 @@ impl App {
         self.luau.pending.clear();
         self.luau.diags.clear();
         self.luau.modes.clear();
+        self.luau.last_request = None;
+        self.luau.sent = None;
+        self.luau.check_ms = 0.0;
     }
 
     /// A script's editor is on screen: show what is known about it, load
@@ -174,20 +221,41 @@ impl App {
         self.schedule_check(60);
     }
 
-    /// Checks the shown script `delay` ms from now (again, if one was due).
+    /// Checks the shown script `delay` ms from now (later, if one was due
+    /// sooner). One timer at a time: typing moves the deadline, and the
+    /// timer, when it fires early, waits out the rest.
     pub(super) fn schedule_check(&mut self, delay: i32) {
         if !self.luau.on {
             return;
         }
-        if let Some(timer) = self.luau.timer.take() {
-            dom::clear_timeout(timer);
+        self.luau.due = dom::now_ms() + f64::from(delay);
+        if !self.luau.timer {
+            self.luau.timer = true;
+            arm_check(delay);
         }
-        self.luau.timer = Some(dom::timeout(delay, || {
-            with_app(|app| {
-                app.luau.timer = None;
-                app.run_check();
-            });
-        }));
+    }
+
+    fn check_timer_fired(&mut self) {
+        let left = self.luau.due - dom::now_ms();
+        if left > 4.0 {
+            arm_check(left.ceil() as i32);
+            return;
+        }
+        self.luau.timer = false;
+        if dom::document().hidden() {
+            // Nobody is looking: check when the page is back.
+            self.luau.check_when_shown = true;
+            return;
+        }
+        self.run_check();
+    }
+
+    /// The page was hidden or shown again (the app went to the background
+    /// or came back).
+    pub(super) fn luau_visibility(&mut self, hidden: bool) {
+        if !hidden && std::mem::take(&mut self.luau.check_when_shown) {
+            self.schedule_check(60);
+        }
     }
 
     /// After the shown script's text changed.
@@ -199,8 +267,19 @@ impl App {
         }
         self.luau.tip = None;
         dom::set_hidden("dtip", true);
-        self.schedule_check(CHECK_DELAY);
+        self.schedule_check(self.check_delay());
         self.draw_luau_status();
+    }
+
+    /// How long after a key to check: the base delay, or longer when checks
+    /// are slow (a phone then rests between them).
+    fn check_delay(&self) -> i32 {
+        let (base, factor, max) = if self.desktop {
+            (CHECK_DELAY, 1.0, CHECK_DELAY_MAX)
+        } else {
+            (CHECK_DELAY_PHONE, 1.5, CHECK_DELAY_MAX_PHONE)
+        };
+        (self.luau.check_ms * factor).clamp(f64::from(base), max) as i32
     }
 
     /// Sends the shown script (and the modules it requires) to the checker.
@@ -230,10 +309,33 @@ impl App {
         let api = Api::shared();
         let key = (self.luau.document_serial, document.revision());
         if self.luau.place_revision != Some(key) || self.luau.place.is_none() {
-            self.luau.generation += 1;
-            let place = PlaceTypes::build(dom_, self.luau.generation, known, api);
-            luau_place(place.generation, &place.defs);
-            self.luau.place = Some(place);
+            // Most edits (a property, a move inside a folder of the same
+            // name) leave the types as they were: then the worker, which
+            // can't forget definitions, is told nothing.
+            let same = self.luau.place.as_ref().and_then(|old| {
+                let again = PlaceTypes::build(dom_, old.generation, known, api);
+                (again.defs == old.defs).then_some(again)
+            });
+            match same {
+                Some(place) => self.luau.place = Some(place),
+                None => {
+                    let held = self.luau.worker_defs_bytes;
+                    if (self.luau.worker_generations >= GENERATIONS_PER_WORKER
+                        && held >= DEFS_BYTES_PER_WORKER)
+                        || held >= MAX_DEFS_BYTES_PER_WORKER
+                    {
+                        self.restart_checker();
+                        return;
+                    }
+                    self.luau.generation += 1;
+                    self.luau.worker_generations += 1;
+                    let place = PlaceTypes::build(dom_, self.luau.generation, known, api);
+                    self.luau.worker_defs_bytes += place.defs.len();
+                    luau_place(place.generation, &place.defs);
+                    self.luau.place = Some(place);
+                    self.luau.last_request = None;
+                }
+            }
             self.luau.place_revision = Some(key);
         }
         let Some(place) = self.luau.place.as_ref() else {
@@ -267,10 +369,7 @@ impl App {
                 "source": rewritten.source,
             }));
         }
-        self.luau.seq += 1;
-        let seq = self.luau.seq;
-        let request = serde_json::json!({
-            "seq": seq,
+        let mut request = serde_json::json!({
             "name": typecheck::module_name(referent),
             "kind": kind_of(referent),
             "env": place.env_name(referent),
@@ -278,11 +377,47 @@ impl App {
             "source": main.source,
             "modules": modules,
         });
+        // The same request as last time (the editor drawn again, a tab
+        // shown again): its answer is already on screen or on its way.
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            request.to_string().hash(&mut hasher);
+            hasher.finish()
+        };
+        if self.luau.last_request == Some(hash) {
+            return;
+        }
+        self.luau.seq += 1;
+        let seq = self.luau.seq;
+        request["seq"] = seq.into();
         if luau_check(&request.to_string()) {
+            self.luau.last_request = Some(hash);
+            self.luau.sent = Some((seq, dom::now_ms()));
             self.luau
                 .pending
                 .insert(seq, (referent, editor.text.clone()));
         }
+    }
+
+    /// Starts the worker afresh, to free the definitions an old one holds
+    /// (see [`GENERATIONS_PER_WORKER`]); it checks again once it is ready.
+    fn restart_checker(&mut self) {
+        luau_stop();
+        self.luau.status = Status::Loading;
+        self.luau.place = None;
+        self.luau.place_revision = None;
+        self.luau.pending.clear();
+        self.luau.last_request = None;
+        self.luau.worker_generations = 0;
+        self.luau.worker_defs_bytes = 0;
+        self.luau.sent = None;
+        self.log(tr!(
+            "Перезапуск проверки типов (освобождение памяти)…",
+            "Restarting the type checker (freeing memory)…"
+        ));
+        self.draw_luau_status();
+        luau_start();
     }
 
     fn luau_status(&mut self, kind: &str, info: &str) {
@@ -308,13 +443,27 @@ impl App {
                     info
                 ));
             }
-            "error" => self.log(info),
+            "error" => {
+                self.luau.last_request = None;
+                self.log(info);
+            }
             _ => {}
         }
         self.draw_luau_status();
     }
 
     fn luau_result(&mut self, seq: u32, json: &str) {
+        if let Some((sent, at)) = self.luau.sent {
+            if sent == seq {
+                self.luau.sent = None;
+                let took = dom::now_ms() - at;
+                self.luau.check_ms = if self.luau.check_ms == 0.0 {
+                    took
+                } else {
+                    (self.luau.check_ms + took) / 2.0
+                };
+            }
+        }
         let Some((referent, text)) = self.luau.pending.remove(&seq) else {
             return;
         };
@@ -330,7 +479,9 @@ impl App {
             .as_ref()
             .is_some_and(|editor| editor.referent == referent);
         if shown && !fresh {
-            // Typed since: the next check is due anyway.
+            // Typed since: the next check is due anyway (and may be of
+            // this very text again, after an undo: send it then).
+            self.luau.last_request = None;
             return;
         }
         self.luau.diags.insert(referent, diags.clone());
@@ -359,7 +510,7 @@ impl App {
             let chip = (errors + warnings > 0).then(|| desk_ui::status_counts(errors, warnings));
             match chip {
                 Some(html) => {
-                    dom::set_html("ed-diag", &html);
+                    dom::set_html_if_changed("ed-diag", &html);
                     dom::set_hidden("ed-diag", false);
                 }
                 None => dom::set_hidden("ed-diag", true),
@@ -369,10 +520,10 @@ impl App {
         if !self.desktop || self.screen != Screen::Doc {
             return;
         }
-        dom::set_html("sb-diag", &desk_ui::status_counts(errors, warnings));
-        dom::set_html("act-diag", &total.to_string());
+        dom::set_html_if_changed("sb-diag", &desk_ui::status_counts(errors, warnings));
+        dom::set_html_if_changed("act-diag", &total.to_string());
         dom::set_hidden("act-diag", total == 0);
-        dom::set_html(
+        dom::set_html_if_changed(
             "bt-diag",
             &if total > 0 {
                 total.to_string()
@@ -391,7 +542,7 @@ impl App {
                 tr!("Проверка типов недоступна", "Type checking unavailable").to_string()
             }
         };
-        dom::set_html("sb-state", &state);
+        dom::set_html_if_changed("sb-state", &state);
         let mode = shown
             .and_then(|r| self.luau.modes.get(&r).copied())
             .or_else(|| {
@@ -399,7 +550,7 @@ impl App {
                     .as_ref()
                     .map(|editor| typecheck::mode_of(&editor.text))
             });
-        dom::set_html(
+        dom::set_html_if_changed(
             "sb-mode",
             &match (mode, self.luau.on) {
                 (Some(mode), true) => format!("Luau · {mode}"),
@@ -418,11 +569,11 @@ impl App {
             return;
         }
         let Some(editor) = self.editor.as_ref() else {
-            dom::set_html("sb-pos", "");
+            dom::set_html_if_changed("sb-pos", "");
             return;
         };
         let (line, column) = editor.caret_position();
-        dom::set_html(
+        dom::set_html_if_changed(
             "sb-pos",
             &trf!("Стр {}, Кол {}", "Ln {}, Col {}", line, column),
         );
@@ -432,14 +583,13 @@ impl App {
     /// The breadcrumb over the code (desktop).
     pub(super) fn draw_crumbs(&mut self) {
         let (Some(document), Some(editor)) = (self.document.as_ref(), self.editor.as_ref()) else {
-            dom::set_html("crumbs", "");
-            dom::set_html("cmd-t", tr!("Найти скрипт", "Find a script"));
+            dom::set_html_if_changed("crumbs", "");
+            dom::set_html_if_changed("cmd-t", tr!("Найти скрипт", "Find a script"));
             return;
         };
-        let starts = crate::textops::line_starts(&editor.text);
         let line = editor.caret_position().0 - 1;
-        let scope = crate::textops::enclosing_function(&editor.text, &starts, line);
-        dom::set_html(
+        let scope = crate::textops::enclosing_function(&editor.text, editor.line_starts(), line);
+        dom::set_html_if_changed(
             "crumbs",
             &desk_ui::crumbs(document, editor.referent, scope.as_deref()),
         );
@@ -452,7 +602,7 @@ impl App {
             .map(|name| crate::ui::esc(name))
             .collect::<Vec<_>>()
             .join(" / ");
-        dom::set_html("cmd-t", &short);
+        dom::set_html_if_changed("cmd-t", &short);
     }
 
     /// The panel under the code, as `self.bottom` says.
@@ -494,7 +644,7 @@ impl App {
                 desk_ui::problems_list(document, &entries, &self.luau_note())
             }
         };
-        dom::set_html("bottom-body", &html);
+        dom::set_html_if_changed("bottom-body", &html);
         if self.bottom == Some(Bottom::Output) {
             if let Some(body) = dom::html_by_id("bottom-body") {
                 body.set_scroll_top(body.scroll_height());
@@ -530,6 +680,7 @@ impl App {
         dom::storage_set("bottom", self.bottom.map_or("", Bottom::key));
         self.draw_bottom();
         if let Some(editor) = self.editor.as_mut() {
+            editor.view_moved();
             editor.draw(true);
         }
     }
@@ -672,6 +823,8 @@ impl App {
             self.luau.place = None;
             self.luau.place_revision = None;
             self.luau.pending.clear();
+            self.luau.last_request = None;
+            self.luau.worker_generations = 0;
             self.luau.diags.clear();
             if let Some(editor) = self.editor.as_mut() {
                 editor.set_diags(Vec::new());

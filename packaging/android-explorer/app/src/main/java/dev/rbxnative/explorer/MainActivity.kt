@@ -145,6 +145,19 @@ class MainActivity : Activity() {
         }
     }
 
+    // A page nobody sees does no work: WebView.onPause stops its animations
+    // and tells it it's hidden (the page then skips type checks). Not
+    // pauseTimers, which would also freeze the sign-in page's WebView.
+    override fun onPause() {
+        super.onPause()
+        web.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        web.onResume()
+    }
+
     override fun onDestroy() {
         io.shutdown()
         net.shutdownNow()
@@ -201,6 +214,9 @@ class MainActivity : Activity() {
         val path = url.path ?: return notFound()
         if (path == "/doc/current") {
             val bytes = current ?: return notFound()
+            // The page asks once per file (and keeps what it parsed): don't
+            // hold a copy of a big place for the rest of the session.
+            current = null
             return response("application/octet-stream", ByteArrayInputStream(bytes))
         }
         val asset = path.trimStart('/')

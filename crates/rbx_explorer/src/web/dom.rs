@@ -38,6 +38,26 @@ pub fn set_html(id: &str, html: &str) {
     }
 }
 
+/// [`set_html`], skipped when the element already holds `html`: what runs
+/// on every key (counts, the caret's position, the breadcrumb) then costs
+/// the browser no parse, style or layout when nothing changed. What was
+/// written is remembered on the element (a hash in `data-h`), so an element
+/// drawn afresh is always filled.
+pub fn set_html_if_changed(id: &str, html: &str) {
+    use std::hash::{Hash, Hasher};
+    let Some(element) = by_id(id) else {
+        return;
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    html.hash(&mut hasher);
+    let hash = format!("{:x}", hasher.finish());
+    if element.get_attribute("data-h").as_deref() == Some(hash.as_str()) {
+        return;
+    }
+    element.set_inner_html(html);
+    let _ = element.set_attribute("data-h", &hash);
+}
+
 pub fn set_style(element: &Element, property: &str, value: &str) {
     if let Some(element) = element.dyn_ref::<HtmlElement>() {
         let _ = element.style().set_property(property, value);
@@ -90,14 +110,35 @@ pub fn storage_set(key: &str, value: &str) {
     }
 }
 
-/// Runs `callback` once after `ms` milliseconds.
-pub fn timeout(ms: i32, callback: impl FnOnce() + 'static) -> i32 {
-    let closure = wasm_bindgen::closure::Closure::once_into_js(callback);
-    window()
-        .set_timeout_with_callback_and_timeout_and_arguments_0(closure.unchecked_ref(), ms)
-        .unwrap_or(0)
+thread_local! {
+    /// Timers set with [`timeout`] that are still to run: one leaves when
+    /// it fires or is cancelled, so the set never outgrows the timers
+    /// actually waiting (cancelling one that already fired adds nothing).
+    static PENDING: std::cell::RefCell<std::collections::HashSet<i32>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
+/// Runs `callback` once after `ms` milliseconds.
+pub fn timeout(ms: i32, callback: impl FnOnce() + 'static) -> i32 {
+    let handle = std::rc::Rc::new(std::cell::Cell::new(0));
+    let fired = handle.clone();
+    let closure = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let waiting = PENDING.with(|set| set.borrow_mut().remove(&fired.get()));
+        if waiting {
+            callback();
+        }
+    });
+    let id = window()
+        .set_timeout_with_callback_and_timeout_and_arguments_0(closure.unchecked_ref(), ms)
+        .unwrap_or(0);
+    handle.set(id);
+    PENDING.with(|set| set.borrow_mut().insert(id));
+    id
+}
+
+/// Cancels a [`timeout`]. The browser still calls it, to no effect: a
+/// `once_into_js` closure is only freed by being called, so clearing the
+/// browser's timer would leak it (one per key press, for the debounces).
 pub fn clear_timeout(handle: i32) {
-    window().clear_timeout_with_handle(handle);
+    PENDING.with(|set| set.borrow_mut().remove(&handle));
 }

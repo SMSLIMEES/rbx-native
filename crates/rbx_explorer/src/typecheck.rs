@@ -697,7 +697,12 @@ pub fn changed_lines(old: &str, new: &str) -> (usize, usize, isize) {
         .take(max_suffix)
         .take_while(|(a, b)| a == b)
         .count();
-    let first = old[..prefix].bytes().filter(|b| *b == b'\n').count();
+    // Bytes, not `str` slices: the prefix may end inside a character
+    // («а» → «б» share their first byte), and a newline is never part of one.
+    let first = old.as_bytes()[..prefix]
+        .iter()
+        .filter(|b| **b == b'\n')
+        .count();
     let old_lines = old.as_bytes()[prefix..old.len() - suffix]
         .iter()
         .filter(|b| **b == b'\n')
@@ -715,6 +720,13 @@ pub fn changed_lines(old: &str, new: &str) -> (usize, usize, isize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changed_lines_survives_a_changed_letter_inside_a_character() {
+        // «а» is d0 b0 and «б» d0 b1: the common prefix ends mid-character.
+        assert_eq!(changed_lines("x\nа", "x\nб"), (1, 1, 0));
+        assert_eq!(changed_lines("é\n", "è\n\n"), (0, 0, 1));
+    }
+
     use super::*;
 
     fn place() -> (WeakDom, Ref, Ref, Ref) {

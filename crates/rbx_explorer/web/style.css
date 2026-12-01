@@ -579,9 +579,10 @@ svg.i.xs { width: 16px; height: 16px; }
 .banner b { font-weight: 500; }
 .empty .btn { margin-top: 8px; }
 .progress { flex: none; height: 4px; overflow: hidden; background: var(--secondary-container); position: relative; }
-.progress div { position: absolute; top: 0; bottom: 0; width: 40%; background: var(--primary); border-radius: 2px;
+.progress div { position: absolute; top: 0; bottom: 0; left: 0; width: 40%; background: var(--primary); border-radius: 2px;
   animation: progress 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
-@keyframes progress { from { left: -40%; } to { left: 100%; } }
+/* transform, not left: moved by the compositor, no layout every frame. */
+@keyframes progress { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 
 @media (min-width: 720px) {
   .home { max-width: 720px; margin: 0 auto; width: 100%; }

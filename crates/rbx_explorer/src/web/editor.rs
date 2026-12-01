@@ -7,7 +7,9 @@
 use rbx_dom::Ref;
 
 use super::dom;
-use crate::highlight::{line_states, State};
+use std::cell::Cell;
+
+use crate::highlight::{line_states, relex_states, render_line, State};
 use crate::history::{Edit, History};
 use crate::textops::{
     byte_of, find_all, indent_after, indent_of, line_of, line_starts, line_text, max_columns,
@@ -54,6 +56,44 @@ pub struct Editor {
     /// What the type checker found, kept in step with edits until the
     /// next check (see [`crate::typecheck::shift`]).
     pub diags: Vec<Diag>,
+    /// The last edit, if it stayed inside one line and changed no other
+    /// line's colours: that line alone needs drawing again.
+    one_line: Option<usize>,
+    /// Lines and columns `layout` last sized the view for.
+    drawn_size: (usize, usize),
+    /// Whether `#diags` / `#marks` hold anything (to skip emptying them
+    /// again on every key).
+    diags_drawn: Cell<bool>,
+    marks_drawn: Cell<bool>,
+    /// `.code`'s scroll and size as last read. Reading them forces the
+    /// browser to lay out the (script-sized) textarea there and then, which
+    /// in a long script costs more than everything else a key does; they
+    /// only change on scroll and resize, which say so ([`Editor::view_moved`]).
+    view: Cell<Option<(f64, f64, f64, f64)>>,
+}
+
+thread_local! {
+    /// When the textarea's real width is next due to be checked (see
+    /// [`Editor::layout`]), and whether a timer is set for it.
+    static WIDTH_DUE: Cell<f64> = const { Cell::new(0.0) };
+    static WIDTH_ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Checks the textarea's width once typing pauses.
+fn arm_width_check(delay: i32) {
+    dom::timeout(delay, || {
+        let left = WIDTH_DUE.with(Cell::get) - dom::now_ms();
+        if left > 4.0 {
+            arm_width_check(left.ceil() as i32);
+            return;
+        }
+        WIDTH_ARMED.with(|armed| armed.set(false));
+        super::with_app(|app| {
+            if let Some(editor) = app.editor.as_ref() {
+                editor.fit_width();
+            }
+        });
+    });
 }
 
 impl Editor {
@@ -77,6 +117,11 @@ impl Editor {
             current: None,
             anchor: None,
             diags: Vec::new(),
+            one_line: None,
+            drawn_size: (usize::MAX, 0),
+            diags_drawn: Cell::new(true),
+            marks_drawn: Cell::new(true),
+            view: Cell::new(None),
         };
         editor.reindex();
         editor
@@ -86,6 +131,46 @@ impl Editor {
         self.starts = line_starts(&self.text);
         self.states = line_states(&self.text);
         self.columns = max_columns(&self.text);
+    }
+
+    /// Makes `new` the text, keeping the line index, the highlighting
+    /// states, the widest line and the diagnostics in step with the edit
+    /// while looking again only at what it touched (typing in a long
+    /// script must not lex all of it on every key).
+    fn take_text(&mut self, new: String) {
+        let (first, old_last, delta) = changed_lines(&self.text, &new);
+        let new_last = (old_last as isize + delta).max(first as isize) as usize;
+        if !self.diags.is_empty() {
+            shift(&mut self.diags, first, old_last, delta);
+        }
+        let widest = |text: &str, starts: &[usize], from: usize, to: usize| {
+            (from..=to.min(starts.len().saturating_sub(1)))
+                .map(|line| visual_width(line_text(text, starts, line), 0))
+                .max()
+                .unwrap_or(0)
+        };
+        let old_widest = widest(&self.text, &self.starts, first, old_last);
+        let old_states = std::mem::take(&mut self.states);
+        self.text = new;
+        self.starts = line_starts(&self.text);
+        let (states, same_from) = relex_states(
+            &self.text,
+            &self.starts,
+            &old_states,
+            first,
+            new_last,
+            delta,
+        );
+        self.states = states;
+        let new_widest = widest(&self.text, &self.starts, first, new_last);
+        if new_widest >= self.columns {
+            self.columns = new_widest;
+        } else if old_widest >= self.columns {
+            // The widest line got shorter: which is widest now?
+            self.columns = max_columns(&self.text);
+        }
+        self.one_line =
+            (delta == 0 && first == new_last && same_from <= first + 1).then_some(first);
     }
 
     /// After the screen's HTML is in place: fill the textarea, measure,
@@ -117,6 +202,7 @@ impl Editor {
             code.set_scroll_top(view.scroll.0);
             code.set_scroll_left(view.scroll.1);
         }
+        self.view_moved();
         self.draw(true);
     }
 
@@ -155,40 +241,71 @@ impl Editor {
         }
         self.line_height = line_height;
         self.char_width = measure_char_width().unwrap_or(font_size * 0.6);
+        self.view_moved();
         self.layout();
         self.drawn = (usize::MAX, 0);
         self.draw(true);
     }
 
     /// Sizes the scrolling content to the whole script.
-    fn layout(&self) {
+    fn layout(&mut self) {
+        self.drawn_size = (self.starts.len(), self.columns);
         let lines = self.starts.len() as f64;
         let height = lines * self.line_height + PAD_TOP * 2.0;
         let digits = self.starts.len().to_string().len().max(2) as f64;
         let gutter = digits * self.char_width * 0.95 + 20.0;
         dom::set_style_id("code-inner", "height", &format!("{height}px"));
         dom::set_style_id("gutter", "min-width", &format!("{gutter}px"));
-        let mut width = (self.columns as f64 + 3.0) * self.char_width + PAD_LEFT + 16.0;
-        if let Some(textarea) = dom::textarea("ta") {
-            let scroll = f64::from(textarea.scroll_width());
-            let client = f64::from(textarea.client_width());
-            if scroll > client + 1.0 {
-                width = width.max(scroll + self.char_width * 4.0);
-            }
-        }
+        let width = (self.columns as f64 + 3.0) * self.char_width + PAD_LEFT + 16.0;
         dom::set_style_id("text-area", "min-width", &format!("{width}px"));
+        // Wide characters (CJK, emoji) take more than a column: the real
+        // width says. Reading it costs a layout of the whole textarea, so
+        // not on every key: once typing pauses.
+        WIDTH_DUE.with(|due| due.set(dom::now_ms() + 250.0));
+        if !WIDTH_ARMED.with(|armed| armed.replace(true)) {
+            arm_width_check(250);
+        }
+    }
+
+    /// Widens the view if the textarea's text is wider than the columns
+    /// say (see [`Editor::layout`]).
+    fn fit_width(&self) {
+        let Some(textarea) = dom::textarea("ta") else {
+            return;
+        };
+        let scroll = f64::from(textarea.scroll_width());
+        let client = f64::from(textarea.client_width());
+        if scroll > client + 1.0 {
+            let width = scroll + self.char_width * 4.0;
+            dom::set_style_id("text-area", "min-width", &format!("{width}px"));
+        }
+    }
+
+    /// `.code` scrolled or changed size: read its scroll again next time.
+    pub fn view_moved(&self) {
+        self.view.set(None);
     }
 
     fn viewport(&self) -> (f64, f64, f64, f64) {
-        match dom::html_by_id("code") {
+        if let Some(view) = self.view.get() {
+            return view;
+        }
+        self.viewport_now()
+    }
+
+    /// [`Editor::viewport`] read from the page (for scrolling it).
+    fn viewport_now(&self) -> (f64, f64, f64, f64) {
+        let view = match dom::html_by_id("code") {
             Some(code) => (
                 f64::from(code.scroll_top()),
                 f64::from(code.client_height()),
                 f64::from(code.scroll_left()),
                 f64::from(code.client_width()),
             ),
-            None => (0.0, 600.0, 0.0, 400.0),
-        }
+            None => return (0.0, 600.0, 0.0, 400.0),
+        };
+        self.view.set(Some(view));
+        view
     }
 
     fn gutter_width(&self) -> f64 {
@@ -226,19 +343,39 @@ impl Editor {
         self.draw_caret_line();
     }
 
+    /// Draws line `line` again in place (the rest of the view is as it was).
+    /// Returns false if it is not drawn, or the view isn't what it expects.
+    fn redraw_line(&self, line: usize) -> bool {
+        let (start, end) = self.drawn;
+        if start == usize::MAX || line < start || line >= end {
+            return false;
+        }
+        let mut row = dom::by_id("hl").and_then(|hl| hl.first_element_child());
+        for _ in start..line {
+            row = row.and_then(|r| r.next_element_sibling());
+        }
+        let Some(row) = row else {
+            return false;
+        };
+        let body = line_text(&self.text, &self.starts, line);
+        let mut html = String::new();
+        if body.is_empty() {
+            html.push(' ');
+        } else {
+            render_line(
+                body,
+                self.states.get(line).copied().unwrap_or_default(),
+                &mut html,
+            );
+        }
+        row.set_inner_html(&html);
+        true
+    }
+
     /// The type checker's findings, and redraws them.
     pub fn set_diags(&mut self, diags: Vec<Diag>) {
         self.diags = diags;
         self.draw_diags();
-    }
-
-    /// Diagnostics follow an edit from the current text to `new`.
-    fn shift_diags(&mut self, new: &str) {
-        if self.diags.is_empty() {
-            return;
-        }
-        let (first, last, delta) = changed_lines(&self.text, new);
-        shift(&mut self.diags, first, last, delta);
     }
 
     /// A diagnostic's bytes in line `line`'s text: start and end.
@@ -300,6 +437,10 @@ impl Editor {
                 }
             }
         }
+        if html.is_empty() && !self.diags_drawn.get() {
+            return;
+        }
+        self.diags_drawn.set(!html.is_empty());
         dom::set_html("diags", &html);
     }
 
@@ -414,7 +555,22 @@ impl Editor {
                 ));
             }
         }
+        if html.is_empty() && !self.marks_drawn.get() {
+            return;
+        }
+        self.marks_drawn.set(!html.is_empty());
         dom::set_html("marks", &html);
+    }
+
+    /// Where each line starts (bytes).
+    pub fn line_starts(&self) -> &[usize] {
+        &self.starts
+    }
+
+    /// The lexer's state at the start of the line `offset` is on.
+    pub fn line_state_at(&self, offset: usize) -> crate::highlight::State {
+        let line = line_of(&self.starts, offset.min(self.text.len()));
+        self.states.get(line).copied().unwrap_or_default()
     }
 
     /// The caret (bytes), if nothing is selected.
@@ -474,8 +630,7 @@ impl Editor {
             return false;
         };
         self.history.record(edit, dom::now_ms());
-        self.shift_diags(&new);
-        self.text = new;
+        self.take_text(new);
         self.selection = after;
         self.changed();
         true
@@ -497,8 +652,7 @@ impl Editor {
     }
 
     fn set_text(&mut self, text: String, selection: (usize, usize)) {
-        self.shift_diags(&text);
-        self.text = text;
+        self.take_text(text);
         if let Some(textarea) = dom::textarea("ta") {
             textarea.set_value(&self.text);
             let _ = textarea.set_selection_range(
@@ -514,16 +668,30 @@ impl Editor {
     fn changed(&mut self) {
         // A marked selection start is a byte offset into the old text.
         self.anchor = None;
-        let lines = self.starts.len();
-        let columns = self.columns;
-        self.reindex();
-        if lines != self.starts.len() || columns != self.columns {
+        // `take_text` has the index up to date; the size follows it.
+        if self.drawn_size != (self.starts.len(), self.columns) {
             self.layout();
         }
-        self.caret_line = line_of(&self.starts, self.selection.1);
+        let caret_line = line_of(&self.starts, self.selection.1);
         if self.find_open {
             self.refind(false);
         }
+        // Typing inside one line: that line, not the whole view.
+        if let Some(line) = self.one_line.take() {
+            if self.redraw_line(line) {
+                if caret_line != self.caret_line {
+                    self.caret_line = caret_line;
+                    self.draw_caret_line();
+                    self.redraw_gutter_current();
+                }
+                // Same lines, same view: nothing else to draw (a scroll
+                // the browser makes for the caret redraws on its own).
+                self.draw_marks();
+                self.draw_diags();
+                return;
+            }
+        }
+        self.caret_line = caret_line;
         self.draw(true);
     }
 
@@ -744,7 +912,7 @@ impl Editor {
         let Some(code) = dom::html_by_id("code") else {
             return;
         };
-        let (top, height, left, width) = self.viewport();
+        let (top, height, left, width) = self.viewport_now();
         let line = line_of(&self.starts, offset);
         let line_start = self.starts[line];
         let column = visual_width(&self.text[line_start..offset.min(self.text.len())], 0);
@@ -752,16 +920,20 @@ impl Editor {
         let margin = self.line_height * 2.0;
         if y < top + margin {
             code.set_scroll_top((y - margin).max(0.0) as i32);
+            self.view_moved();
         } else if y + self.line_height > top + height - margin {
             code.set_scroll_top((y + self.line_height + margin - height) as i32);
+            self.view_moved();
         }
         let gutter = self.gutter_width();
         let x = PAD_LEFT + column as f64 * self.char_width;
         let visible = width - gutter;
         if x < left + self.char_width {
             code.set_scroll_left((x - self.char_width * 6.0).max(0.0) as i32);
+            self.view_moved();
         } else if x > left + visible - self.char_width * 2.0 {
             code.set_scroll_left((x - visible + self.char_width * 4.0) as i32);
+            self.view_moved();
         }
     }
 
@@ -770,9 +942,10 @@ impl Editor {
         let index = line.saturating_sub(1).min(self.starts.len() - 1);
         let at = self.starts[index];
         if let Some(code) = dom::html_by_id("code") {
-            let (_, height, _, _) = self.viewport();
+            let (_, height, _, _) = self.viewport_now();
             let y = PAD_TOP + index as f64 * self.line_height;
             code.set_scroll_top((y - height / 3.0).max(0.0) as i32);
+            self.view_moved();
         }
         self.select(at, at);
         self.draw(false);
