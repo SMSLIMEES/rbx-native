@@ -50,6 +50,8 @@ const STYLUA_WASM: &[u8] =
 
 const TITLE: &str = "RobloxExplorer";
 const EXTENSIONS: [&str; 4] = ["rbxl", "rbxm", "rbxlx", "rbxmx"];
+/// Scripts on their own (as Rojo and editors keep them).
+const SCRIPT_EXTENSIONS: [&str; 2] = ["lua", "luau"];
 const MAX_RECENTS: usize = 12;
 
 /// The page's bridge: `window.Android`, forwarding to [`Host::handle`].
@@ -293,9 +295,22 @@ impl Host {
                 }
             }
             "pick" => {
+                let all: Vec<&str> = EXTENSIONS
+                    .iter()
+                    .chain(&SCRIPT_EXTENSIONS)
+                    .copied()
+                    .collect();
                 let picked = rfd::FileDialog::new()
-                    .set_title(self.tr("Открыть место или модель", "Open a place or model"))
+                    .set_title(self.tr(
+                        "Открыть место, модель или скрипт",
+                        "Open a place, model or script",
+                    ))
+                    .add_filter(
+                        self.tr("Roblox и скрипты Luau", "Roblox and Luau scripts"),
+                        &all,
+                    )
                     .add_filter("Roblox", &EXTENSIONS)
+                    .add_filter("Luau", &SCRIPT_EXTENSIONS)
                     .pick_file();
                 if let Some(path) = picked {
                     self.open_path(&path);
@@ -372,7 +387,14 @@ impl Host {
             let mut dialog = rfd::FileDialog::new()
                 .set_title(self.tr("Сохранить копию", "Save a copy"))
                 .set_file_name(name)
-                .add_filter("Roblox", &[extension.as_str()]);
+                .add_filter(
+                    if SCRIPT_EXTENSIONS.contains(&extension.as_str()) {
+                        "Luau"
+                    } else {
+                        "Roblox"
+                    },
+                    &[extension.as_str()],
+                );
             if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
                 dialog = dialog.set_directory(dir);
             }

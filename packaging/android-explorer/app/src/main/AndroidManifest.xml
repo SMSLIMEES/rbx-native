@@ -46,6 +46,20 @@
                 <data android:pathPattern=".*\\.rbxm" />
                 <data android:pathPattern=".*\\.rbxlx" />
                 <data android:pathPattern=".*\\.rbxmx" />
+                <!-- Scripts on their own (Rojo projects, editors). -->
+                <data android:pathPattern=".*\\.lua" />
+                <data android:pathPattern=".*\\.luau" />
+                <data android:pathPattern=".*\\..*\\.lua" />
+                <data android:pathPattern=".*\\..*\\.luau" />
+            </intent-filter>
+            <!-- What some file managers call a Lua script. Not text/plain:
+                 the app would then turn up for every shared text. -->
+            <intent-filter android:label="@string/open_file">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/x-lua" />
+                <data android:mimeType="application/x-lua" />
+                <data android:mimeType="text/x-luau" />
             </intent-filter>
             <intent-filter android:label="@string/open_file">
                 <action android:name="android.intent.action.VIEW" />

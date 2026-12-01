@@ -14,6 +14,7 @@ mod dom;
 mod editing;
 mod editor;
 mod luau;
+mod picker;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -218,6 +219,8 @@ struct App {
     luau: luau::Luau,
     /// The panel under the code on a computer, if open.
     bottom: Option<crate::desk_ui::Bottom>,
+    /// The square colour picker, while open.
+    picker: Option<picker::Picker>,
 }
 
 thread_local! {
@@ -294,6 +297,7 @@ pub fn start() {
         just_dragged: false,
         style: crate::settings::Style::from_key(&dom::storage_get("style").unwrap_or_default()),
         luau: luau::Luau::new(),
+        picker: None,
         bottom: crate::desk_ui::Bottom::from_key(
             &dom::storage_get("bottom").unwrap_or_else(|| "problems".to_string()),
         ),
@@ -510,6 +514,24 @@ fn install_listeners() {
         let id = target_id(&event);
         with_app(|app| app.on_input(&id));
     });
+
+    // The colour picker's square and hue bar: pointer events, for a
+    // finger and a mouse alike.
+    listen(&document, "pointerdown", false, |event| {
+        if let Some(pointer) = event.dyn_ref::<MouseEvent>() {
+            with_app(|app| app.picker_pointer_down(pointer));
+        }
+    });
+    listen(&document, "pointermove", false, |event| {
+        if let Some(pointer) = event.dyn_ref::<MouseEvent>() {
+            with_app(|app| app.picker_pointer_move(pointer));
+        }
+    });
+    for name in ["pointerup", "pointercancel"] {
+        listen(&document, name, false, |_| {
+            with_app(|app| app.picker_pointer_up());
+        });
+    }
 
     listen(&document, "beforeinput", false, |event| {
         if target_id(&event) != "ta" {
@@ -957,6 +979,16 @@ impl App {
                 self.screen = Screen::Doc;
                 self.close_overlay();
                 self.render();
+                // A script file: straight to its code.
+                let script = self
+                    .document
+                    .as_ref()
+                    .filter(|document| document.format() == Format::Script)
+                    .and_then(Document::file_script);
+                if let Some(script) = script {
+                    self.selected = Some(script);
+                    self.open_script(script);
+                }
                 true
             }
             Err(err) => {
@@ -969,7 +1001,7 @@ impl App {
                 self.show_dialog(&ui::dialog(
                     Some(s::ERROR),
                     tr!("Не удалось открыть", "Couldn't open"),
-                    &trf!("«{}» не похож на место или модель Roblox.<br><br><span style=\"font-family:var(--font-mono);font-size:12px\">{}</span>", "“{}” doesn't look like a Roblox place or model.<br><br><span style=\"font-family:var(--font-mono);font-size:12px\">{}</span>",
+                    &trf!("«{}» не похож на место, модель или скрипт Roblox.<br><br><span style=\"font-family:var(--font-mono);font-size:12px\">{}</span>", "“{}” doesn't look like a Roblox place, model or script.<br><br><span style=\"font-family:var(--font-mono);font-size:12px\">{}</span>",
                         ui::esc(name),
                         ui::esc(&err)
                     ),
@@ -2084,7 +2116,7 @@ impl App {
             "about" => self.show_dialog(&ui::dialog(
                 Some(s::ACCOUNT_TREE),
                 "RobloxExplorer",
-                tr!("Просмотр мест и моделей Roblox (.rbxl, .rbxm, .rbxlx, .rbxmx): иерархия Explorer, свойства объектов и редактор скриптов Luau с подсветкой.<br><br>Написано на Rust поверх парсеров rbx-native. Иконки — Material Symbols (Apache 2.0).", "View and edit Roblox places and models (.rbxl, .rbxm, .rbxlx, .rbxmx): the Explorer hierarchy, object properties and a Luau script editor with highlighting.<br><br>Written in Rust on top of the rbx-native parsers. Icons: Material Symbols (Apache 2.0)."),
+                tr!("Просмотр мест и моделей Roblox (.rbxl, .rbxm, .rbxlx, .rbxmx) и скриптов (.lua, .luau): иерархия Explorer, свойства объектов и редактор скриптов Luau с подсветкой.<br><br>Написано на Rust поверх парсеров rbx-native. Иконки — Material Symbols (Apache 2.0). Проверка типов — @luau-rs/luau (MIT) с типами Roblox из luau-lsp (MIT). Форматирование — StyLua (MPL-2.0).", "View and edit Roblox places and models (.rbxl, .rbxm, .rbxlx, .rbxmx) and scripts (.lua, .luau): the Explorer hierarchy, object properties and a Luau script editor with highlighting.<br><br>Written in Rust on top of the rbx-native parsers. Icons: Material Symbols (Apache 2.0). Type checking: @luau-rs/luau (MIT) with Roblox types from luau-lsp (MIT). Formatting: StyLua (MPL-2.0)."),
                 &[("dismiss", tr!("Закрыть", "Close"), "text")],
             )),
             "dismiss" => self.dismiss(),
@@ -2147,6 +2179,10 @@ impl App {
             }
             "fmt-xml" => {
                 self.save_as_format = Format::Xml;
+                self.show_save_as();
+            }
+            "fmt-script" => {
+                self.save_as_format = Format::Script;
                 self.show_save_as();
             }
             "save-as-ok" => {
@@ -2284,6 +2320,21 @@ impl App {
             "bottom-output" => self.toggle_bottom(Some(crate::desk_ui::Bottom::Output)),
             "bottom-close" => self.toggle_bottom(None),
             "quick-open" => self.quick_open(),
+            "pick-color" => {
+                if let Some(target) = element.get_attribute("data-key") {
+                    self.open_picker(&target);
+                }
+            }
+            "pick-quick" => {
+                if let Some(rgb) = element
+                    .get_attribute("data-key")
+                    .and_then(|key| crate::settings::parse_hex(&key))
+                {
+                    self.picker_set(rgb, true);
+                }
+            }
+            "pick-ok" => self.picker_ok(),
+            "pick-cancel" => self.picker_cancel(),
             "quick-go" => {
                 if let Some(referent) = referent {
                     self.quick_go(referent);
@@ -2470,6 +2521,17 @@ impl App {
                 document.suggested_name(Format::Xml)
             )
         );
+        // A model of one script can also go back to a .lua / .luau file.
+        let body = if document.file_script().is_some() {
+            body + &option(
+                "fmt-script",
+                self.save_as_format == Format::Script,
+                tr!("Скрипт Luau", "Luau script"),
+                document.suggested_name(Format::Script),
+            )
+        } else {
+            body
+        };
         self.show_dialog(&ui::dialog(
             Some(s::SAVE_AS),
             tr!("Сохранить копию", "Save a copy"),
@@ -2482,6 +2544,10 @@ impl App {
     }
 
     fn on_input(&mut self, id: &str) {
+        if id == "cp-hex" {
+            self.picker_hex();
+            return;
+        }
         if id.starts_with("set-") {
             self.settings_input(id);
             return;
@@ -2550,6 +2616,14 @@ impl App {
     fn on_key(&mut self, key: &KeyboardEvent, id: &str) -> bool {
         let name = key.key();
         let ctrl = key.ctrl_key() || key.meta_key();
+        if self.picker_open() {
+            match name.as_str() {
+                "Escape" => self.picker_cancel(),
+                "Enter" => self.picker_ok(),
+                _ => return false,
+            }
+            return true;
+        }
         if name == "Escape" {
             if self.completion.is_some() {
                 self.hide_completion();
@@ -2818,6 +2892,10 @@ impl App {
     /// Back: close what is on top. `false` when there is nothing left to
     /// close (the host then leaves the app).
     fn back(&mut self) -> bool {
+        if self.picker_open() {
+            self.picker_cancel();
+            return true;
+        }
         if self.overlay == Overlay::Dialog {
             self.dismiss();
             return true;

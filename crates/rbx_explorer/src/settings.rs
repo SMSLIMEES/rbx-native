@@ -100,9 +100,57 @@ impl Style {
         }
     }
 
-    /// Whether the interface colour (and the palette made from it) applies.
-    pub fn takes_accent(self) -> bool {
+    /// Whether the interface colour builds the whole palette (surfaces
+    /// too). The other styles keep their surfaces and take it as their
+    /// accent: buttons, selection, switches.
+    pub fn takes_palette(self) -> bool {
         self == Style::Material
+    }
+
+    /// The style's own accent, what "no colour picked" looks like.
+    /// The editor colours `style.css` gives this style, in [`TOKENS`]'
+    /// order; `None` for Material, whose come from the interface colour.
+    fn syntax_colours(self, dark: bool) -> Option<[&'static str; 11]> {
+        Some(match (self, dark) {
+            (Style::Material, _) => return None,
+            (Style::Fluent, false) => [
+                "#0000ff", "#a31515", "#098658", "#008000", "#267f99", "#795e26", "#0070c1",
+                "#0000ff", "#3b3b3b", "#1f1f1f", "#ffffff",
+            ],
+            (Style::Fluent, true) => [
+                "#569cd6", "#ce9178", "#b5cea8", "#6a9955", "#4ec9b0", "#dcdcaa", "#4fc1ff",
+                "#569cd6", "#d4d4d4", "#d4d4d4", "#1e1e1e",
+            ],
+            (Style::Studio, false) => [
+                "#00007f", "#7f007f", "#007f7f", "#007f09", "#00007f", "#000000", "#007f7f",
+                "#00007f", "#7f7f00", "#000000", "#ffffff",
+            ],
+            (Style::Studio, true) => [
+                "#f86d7c", "#adf195", "#ffc600", "#666666", "#84d6f7", "#fdfbac", "#ffc600",
+                "#f86d7c", "#cccccc", "#cccccc", "#252525",
+            ],
+            (Style::Ide, false) => [
+                "#cf222e", "#0a3069", "#953800", "#59636e", "#0550ae", "#6639ba", "#0550ae",
+                "#953800", "#1f2328", "#1f2328", "#ffffff",
+            ],
+            (Style::Ide, true) => [
+                "#ff7b72", "#7ee787", "#ffa657", "#8b949e", "#79c0ff", "#d2a8ff", "#79c0ff",
+                "#ffa657", "#ff7b72", "#e6edf3", "#0d1117",
+            ],
+        })
+    }
+
+    pub fn default_accent(self, dark: bool) -> &'static str {
+        match (self, dark) {
+            (Style::Material, false) => "#3b6939",
+            (Style::Material, true) => "#a1d39a",
+            (Style::Fluent, false) => "#005fb8",
+            (Style::Fluent, true) => "#60cdff",
+            (Style::Studio, false) => "#0079d3",
+            (Style::Studio, true) => "#00a2ff",
+            (Style::Ide, false) => "#1a7f37",
+            (Style::Ide, true) => "#3fb950",
+        }
     }
 }
 
@@ -270,11 +318,17 @@ impl Look {
 
     /// The colour token `key` shows on a light or dark page.
     pub fn token_colour(&self, key: &str, dark: bool) -> String {
+        self.token_colour_in(key, dark, Style::Material)
+    }
+
+    /// [`Look::token_colour`] as seen under `style`, whose own editor
+    /// colours stand when the syntax follows the theme.
+    pub fn token_colour_in(&self, key: &str, dark: bool, style: Style) -> String {
         if let Some((_, rgb)) = self.overrides.iter().find(|(k, _)| *k == key) {
             return hex(*rgb);
         }
         let index = TOKENS.iter().position(|t| t.1 == key).unwrap_or(0);
-        if let Some(colours) = self.syntax.colours(dark) {
+        if let Some(colours) = self.syntax.colours(dark).or(style.syntax_colours(dark)) {
             return colours[index].to_string();
         }
         let palette = self.accent.map(|seed| Palette::new(seed, dark));
@@ -286,11 +340,12 @@ impl Look {
         self.css_for(Style::Material)
     }
 
-    /// [`Look::css`] under `style`: only Material takes the interface
-    /// colour; the editor colours apply to every style. The selectors
-    /// outweigh the styles' own (`:root[data-style=…]`).
+    /// [`Look::css`] under `style`: Material makes its whole palette from
+    /// the interface colour, the other styles take it as their accent; the
+    /// editor colours apply to every style. The selectors outweigh the
+    /// styles' own (`:root[data-style=…]`).
     pub fn css_for(&self, style: Style) -> String {
-        let accent = self.accent.filter(|_| style.takes_accent());
+        let accent = self.accent;
         if self.syntax == Syntax::Theme && self.overrides.is_empty() && accent.is_none() {
             return String::new();
         }
@@ -301,7 +356,29 @@ impl Look {
             } else {
                 ":root:root:root{"
             });
-            if let Some(seed) = accent {
+            if let (Some(seed), false) = (accent, style.takes_palette()) {
+                let palette = Palette::new(seed, dark);
+                let roles = palette.roles();
+                for (name, value) in &roles {
+                    if matches!(
+                        *name,
+                        "primary"
+                            | "on-primary"
+                            | "primary-container"
+                            | "on-primary-container"
+                            | "inverse-primary"
+                    ) {
+                        let _ = write!(out, "--{name}:{value};");
+                    }
+                }
+                // Studio's status bar is the accent with white text, in
+                // both themes: the light theme's tone keeps that readable.
+                if style == Style::Studio {
+                    let strong = hex(Palette::new(seed, false).primary());
+                    let _ = write!(out, "--status-bg:{strong};");
+                }
+            }
+            if let (Some(seed), true) = (accent, style.takes_palette()) {
                 let palette = Palette::new(seed, dark);
                 for (name, value) in palette.roles() {
                     let _ = write!(out, "--{name}:{value};");
@@ -669,10 +746,10 @@ pub fn screen(prefs: &Prefs) -> String {
             "<button class=\"swatch st{}\" data-act=\"set-accent\" data-key=\"{}\" title=\"{label}\" aria-label=\"{label}\" style=\"--sw:{}\">{}</button>",
             if on { " on" } else { "" },
             if index == 0 { "" } else { colour },
-            match (index, prefs.dark) {
-                (0, false) => "#3b6939".to_string(),
-                (0, true) => "#a1d39a".to_string(),
-                _ => shown,
+            if index == 0 {
+                prefs.style.default_accent(prefs.dark).to_string()
+            } else {
+                shown
             },
             if on { icon(s::CHECK) } else { String::new() }
         );
@@ -682,19 +759,23 @@ pub fn screen(prefs: &Prefs) -> String {
         .filter(|c| !ACCENTS.iter().any(|a| a.0 == *c));
     let _ = write!(
         out,
-        "<label class=\"swatch custom{}\" title=\"{t}\" aria-label=\"{t}\">{}<input type=\"color\" id=\"set-accent\" value=\"{}\"></label></div><div class=\"t-body-s muted\">{}</div></div>",
+        "<button class=\"swatch custom st{}\" data-act=\"pick-color\" data-key=\"set-accent\" title=\"{t}\" aria-label=\"{t}\"{}>{}<input type=\"hidden\" id=\"set-accent\" value=\"{}\"></button></div><div class=\"t-body-s muted\">{}</div></div>",
         if custom.is_some() { " on" } else { "" },
-        icon(s::COLORS),
-        custom.unwrap_or("#335fff"),
-        if prefs.style.takes_accent() {
+        custom.map_or_else(String::new, |c| format!(" style=\"--sw:{c}\"")),
+        icon(if custom.is_some() { s::CHECK } else { s::COLORS }),
+        // The picker starts on the colour in use now.
+        current
+            .as_deref()
+            .unwrap_or_else(|| prefs.style.default_accent(prefs.dark)),
+        if prefs.style.takes_palette() {
             tr!(
-                "Из одного цвета строится вся палитра Material You — для светлой и тёмной темы.",
-                "One colour builds the whole Material You palette, for light and dark."
+                "Из одного цвета строится вся палитра Material You — для светлой и тёмной темы. Последний кружок — любой цвет на квадратной палитре.",
+                "One colour builds the whole Material You palette, for light and dark. The last circle picks any colour on a square palette."
             )
         } else {
             tr!(
-                "Цвет интерфейса меняет стиль Material You; у этого стиля свои цвета.",
-                "The interface colour is for the Material You style; this style has its own colours."
+                "Цвет акцента этого стиля: кнопки, выделение, переключатели. Последний кружок — любой цвет на квадратной палитре.",
+                "This style's accent: buttons, selection, switches. The last circle picks any colour on a square palette."
             )
         },
         t = tr!("Свой цвет", "Custom colour"),
@@ -726,11 +807,11 @@ pub fn screen(prefs: &Prefs) -> String {
     }
     out.push_str("</pre><div class=\"tokens\">");
     for (_, key, ru, en) in TOKENS {
-        let colour = look.token_colour(key, prefs.dark);
+        let colour = look.token_colour_in(key, prefs.dark, prefs.style);
         let changed = look.overrides.iter().any(|o| o.0 == key);
         let _ = write!(
             out,
-            "<label class=\"token{}\"><input type=\"color\" id=\"set-syn-{key}\" value=\"{colour}\"><span>{}</span></label>",
+            "<button class=\"token st{}\" data-act=\"pick-color\" data-key=\"set-syn-{key}\"><i class=\"tok-sw\" style=\"--sw:{colour}\"></i><input type=\"hidden\" id=\"set-syn-{key}\" value=\"{colour}\"><span>{}</span></button>",
             if changed { " changed" } else { "" },
             esc(if crate::i18n::en() { en } else { ru })
         );
@@ -780,6 +861,73 @@ pub fn screen(prefs: &Prefs) -> String {
     out
 }
 
+// ---- the square colour picker ------------------------------------------
+
+/// `rgb` as hue (0–360), saturation and value (0–1).
+pub fn rgb_to_hsv(rgb: Rgb) -> (f64, f64, f64) {
+    let [r, g, b] = rgb.map(|c| f64::from(c) / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let hue = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / delta).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let saturation = if max == 0.0 { 0.0 } else { delta / max };
+    (hue, saturation, max)
+}
+
+/// The colour at hue `h` (0–360), saturation `s` and value `v` (0–1).
+pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> Rgb {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r, g, b].map(|channel| ((channel + m) * 255.0).round() as u8)
+}
+
+/// Colours one tap away under the square.
+const QUICK_COLOURS: [&str; 12] = [
+    "#e53935", "#fb8c00", "#fdd835", "#43a047", "#00897b", "#00acc1", "#1e88e5", "#3949ab",
+    "#8e24aa", "#d81b60", "#6d4c41", "#757575",
+];
+
+/// The picker: a saturation × brightness square for the hue on the bar
+/// under it, the hex code, the colour before and quick colours. `rgb` is
+/// where it starts.
+pub fn color_picker(title: &str, rgb: Rgb) -> String {
+    let old = hex(rgb);
+    let mut quick = String::new();
+    for colour in QUICK_COLOURS {
+        let _ = write!(
+            quick,
+            "<button class=\"cp-q st\" data-act=\"pick-quick\" data-key=\"{colour}\" style=\"--sw:{colour}\" aria-label=\"{colour}\"></button>"
+        );
+    }
+    format!(
+        "<div class=\"scrim cp-scrim\" data-act=\"pick-cancel\"></div><div class=\"cpick\" role=\"dialog\" aria-label=\"{t}\"><div class=\"cp-head\">{t}</div><div class=\"cp-sv\" id=\"cp-sv\"><i class=\"cp-dot\" id=\"cp-dot\"></i></div><div class=\"cp-hue\" id=\"cp-hue\"><i class=\"cp-knob\" id=\"cp-knob\"></i></div><div class=\"cp-row\"><button class=\"cp-old st\" data-act=\"pick-quick\" data-key=\"{old}\" style=\"--sw:{old}\" title=\"{was}\" aria-label=\"{was}\"></button><i class=\"cp-new\" id=\"cp-new\" style=\"--sw:{old}\"></i><label class=\"field cp-hexf\"><input id=\"cp-hex\" value=\"{old}\" maxlength=\"7\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><span class=\"lbl\">HEX</span></label></div><div class=\"cp-quick\">{quick}</div><div class=\"d-actions\"><button class=\"btn text st\" data-act=\"pick-cancel\">{cancel}</button><button class=\"btn filled st\" data-act=\"pick-ok\">{ok}</button></div></div>",
+        t = esc(title),
+        was = tr!("Как было", "As it was"),
+        cancel = tr!("Отмена", "Cancel"),
+        ok = tr!("Готово", "Done"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,21 +952,65 @@ mod tests {
     }
 
     #[test]
-    fn only_the_material_style_takes_the_accent() {
+    fn token_swatches_follow_the_style() {
+        let look = Look::default();
+        assert_eq!(look.token_colour_in("kw", false, Style::Studio), "#00007f");
+        assert_eq!(look.token_colour_in("bg", true, Style::Ide), "#0d1117");
+        let picked = Look {
+            syntax: Syntax::Monokai,
+            ..Look::default()
+        };
+        assert_eq!(
+            picked.token_colour_in("kw", false, Style::Studio),
+            "#f92672"
+        );
+    }
+
+    #[test]
+    fn hsv_round_trips() {
+        for rgb in [
+            [0, 0, 0],
+            [255, 255, 255],
+            [255, 0, 0],
+            [16, 99, 197],
+            [51, 222, 89],
+            [200, 30, 160],
+        ] {
+            let (h, s, v) = rgb_to_hsv(rgb);
+            assert_eq!(hsv_to_rgb(h, s, v), rgb, "{rgb:?}");
+        }
+        assert_eq!(hsv_to_rgb(120.0, 1.0, 1.0), [0, 255, 0]);
+        assert_eq!(hsv_to_rgb(360.0, 1.0, 1.0), [255, 0, 0]);
+        let html = color_picker("Цвет", [16, 99, 197]);
+        assert!(html.contains("id=\"cp-sv\"") && html.contains("value=\"#1063c5\""));
+    }
+
+    #[test]
+    fn every_style_takes_the_accent() {
         let look = Look {
             accent: Some([0x33, 0x5f, 0xff]),
             syntax: Syntax::Theme,
             overrides: Vec::new(),
         };
-        assert!(look.css_for(Style::Material).contains("--primary:"));
-        assert_eq!(look.css_for(Style::Ide), "");
+        let material = look.css_for(Style::Material);
+        assert!(material.contains("--primary:") && material.contains("--surface:"));
+        // The other styles keep their surfaces and take the accent.
+        let ide = look.css_for(Style::Ide);
+        assert!(ide.contains("--primary:") && ide.contains("--on-primary:"));
+        assert!(!ide.contains("--surface:"));
+        assert!(look.css_for(Style::Studio).contains("--status-bg:"));
         let mono = Look {
             syntax: Syntax::Monokai,
             ..look
         };
         let css = mono.css_for(Style::Fluent);
         assert!(css.starts_with(":root:root:root{"));
-        assert!(!css.contains("--primary:"));
+        assert!(!css.contains("--surface:"));
+        let plain = Look {
+            accent: None,
+            ..mono.clone()
+        };
+        assert!(!plain.css_for(Style::Fluent).contains("--primary:"));
         for style in Style::ALL {
             assert_eq!(Style::from_key(style.key()), style);
         }
@@ -863,13 +1055,15 @@ mod tests {
         };
         let css = look.css();
         assert!(css.contains("--syn-keyword:#0000ff;"));
-        // Styles other than Material keep their own palette.
+        // Styles other than Material keep their own surfaces but take the
+        // accent (changing the style mustn't make the colour stop working).
         let accented = Look {
             accent: Some([0x33, 0x5f, 0xff]),
             ..Look::default()
         };
-        assert!(accented.css_for(Style::Material).contains("--primary:"));
-        assert_eq!(accented.css_for(Style::Fluent), "");
+        assert!(accented.css_for(Style::Material).contains("--surface:"));
+        let fluent = accented.css_for(Style::Fluent);
+        assert!(fluent.contains("--primary:") && !fluent.contains("--surface:"));
         assert!(css.contains("--syn-keyword:#f86d7c;"));
         assert!(!css.contains("--primary:"));
     }

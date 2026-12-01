@@ -70,13 +70,15 @@ pub(crate) fn icon_btn(act: &str, path: &str, label: &str, extra: &str) -> Strin
 
 /// "Место · бинарный · 4,2 МБ".
 pub fn describe_file(kind: Kind, format: Format, bytes: usize) -> String {
-    let kind = match kind {
-        Kind::Place => tr!("Место", "Place"),
-        Kind::Model => tr!("Модель", "Model"),
+    let kind = match (kind, format) {
+        (_, Format::Script) => tr!("Скрипт", "Script"),
+        (Kind::Place, _) => tr!("Место", "Place"),
+        (Kind::Model, _) => tr!("Модель", "Model"),
     };
     let format = match format {
         Format::Binary => tr!("бинарный", "binary"),
         Format::Xml => "XML",
+        Format::Script => "Luau",
     };
     format!("{kind} · {format} · {}", human_bytes(bytes))
 }
@@ -93,6 +95,8 @@ fn file_icon(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".rbxl") || lower.ends_with(".rbxlx") {
         s::C_PUBLIC
+    } else if crate::document::is_script_file_name(&lower) {
+        s::CODE
     } else {
         s::C_CUBE
     }
@@ -125,11 +129,11 @@ pub fn home(recents: &[Recent], theme_icon: &str, cloud: &CloudState) -> String 
         svg(s::ACCOUNT_TREE_FILL, "")
     );
     out.push_str(tr!(
-        "<h2>Открыть место или модель</h2>",
-        "<h2>Open a place or model</h2>"
+        "<h2>Открыть место, модель или скрипт</h2>",
+        "<h2>Open a place, model or script</h2>"
     ));
     out.push_str(tr!("<p>Иерархия Explorer, свойства объектов и редактор скриптов Luau — прямо на телефоне. Без 3D, только структура и код.</p>", "<p>The Explorer hierarchy, object properties and a Luau script editor — right on your phone. No 3D, just structure and code.</p>"));
-    out.push_str("<div class=\"chips\"><span class=\"chip\">.rbxl</span><span class=\"chip\">.rbxm</span><span class=\"chip\">.rbxlx</span><span class=\"chip\">.rbxmx</span></div>");
+    out.push_str("<div class=\"chips\"><span class=\"chip\">.rbxl</span><span class=\"chip\">.rbxm</span><span class=\"chip\">.rbxlx</span><span class=\"chip\">.rbxmx</span><span class=\"chip\">.lua</span><span class=\"chip\">.luau</span></div>");
     let _ = write!(out, "{}", trf!("<div class=\"actions\"><button class=\"btn filled large has-icon st\" data-act=\"pick\">{}Выбрать файл</button></div></div>", "<div class=\"actions\"><button class=\"btn filled large has-icon st\" data-act=\"pick\">{}Choose file</button></div></div>",
         icon(s::FOLDER_OPEN)
     ));
@@ -620,9 +624,10 @@ pub fn doc_titles(document: &Document) -> String {
     } else {
         ""
     };
-    let kind = match document.kind() {
-        Kind::Place => tr!("Место", "Place"),
-        Kind::Model => tr!("Модель", "Model"),
+    let kind = match (document.kind(), document.format()) {
+        (_, Format::Script) => tr!("Скрипт Luau", "Luau script"),
+        (Kind::Place, _) => tr!("Место", "Place"),
+        (Kind::Model, _) => tr!("Модель", "Model"),
     };
     format!(
         "<div class=\"title\">{}{dirty}</div><div class=\"subtitle\">{kind} · {}</div>",

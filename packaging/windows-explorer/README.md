@@ -2,7 +2,7 @@
 
 Тот же RobloxExplorer, что и на Android, — проводник Explorer, свойства
 объектов, вставка/перемещение/удаление объектов и редактор скриптов Luau для
-`.rbxl`, `.rbxm`, `.rbxlx` и `.rbxmx`, — в окне Windows.
+`.rbxl`, `.rbxm`, `.rbxlx` и `.rbxmx`, а также отдельные скрипты `.lua` и `.luau`, — в окне Windows.
 
 ## Как запустить
 

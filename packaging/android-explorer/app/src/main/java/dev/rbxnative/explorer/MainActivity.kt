@@ -877,7 +877,9 @@ class MainActivity : Activity() {
                 saveBytes = bytes
                 val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
-                    type = if (name.endsWith("x")) "application/xml" else "application/octet-stream"
+                    // Scripts (.lua/.luau) go as octet-stream too: with
+                    // text/plain some providers would make it "name.luau.txt".
+                    type = if (name.endsWith(".rbxlx") || name.endsWith(".rbxmx")) "application/xml" else "application/octet-stream"
                     putExtra(Intent.EXTRA_TITLE, name)
                 }
                 @Suppress("DEPRECATION")

@@ -381,7 +381,7 @@ pub fn value_dialog(
                 let _ = write!(hex, "{byte:02x}");
                 hex
             });
-        let _ = write!(body, "{}", trf!("<label class=\"color-pick\"><input id=\"pc\" type=\"color\" value=\"{hex}\"><span>Палитра</span></label>", "<label class=\"color-pick\"><input id=\"pc\" type=\"color\" value=\"{hex}\"><span>Palette</span></label>"
+        let _ = write!(body, "{}", trf!("<button class=\"color-pick st\" data-act=\"pick-color\" data-key=\"pc\"><i class=\"tok-sw\" id=\"pc-sw\" style=\"--sw:{hex}\"></i><input id=\"pc\" type=\"hidden\" value=\"{hex}\"><span>Палитра</span></button>", "<button class=\"color-pick st\" data-act=\"pick-color\" data-key=\"pc\"><i class=\"tok-sw\" id=\"pc-sw\" style=\"--sw:{hex}\"></i><input id=\"pc\" type=\"hidden\" value=\"{hex}\"><span>Palette</span></button>"
         ));
     }
     let labels = edit.labels();
