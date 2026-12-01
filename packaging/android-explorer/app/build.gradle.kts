@@ -14,6 +14,8 @@ val syncWebAssets by tasks.registering(Copy::class) {
     from(webRoot) {
         include("index.html")
         include("style.css")
+        // Type checking and formatting (its tools are under pkg/luau).
+        include("luau.js")
         include("pkg/**")
         into("web")
     }
