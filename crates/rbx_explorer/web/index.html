@@ -156,10 +156,15 @@ window.rbxHost = {
   cloudConnectCookie(cookie) { android?.cloudConnectCookie?.(cookie); },
   cloudSwitch(id) { android?.cloudSwitch?.(id); },
   cloudGroup(id) { android?.cloudGroup?.(id); },
-  cloudUpload(universe, place, view, xml, publish) {
+  // `title`/`notes`: the new version's name and notes, when not empty.
+  cloudUpload(universe, place, view, xml, publish, title, notes) {
     if (!android) return;
     stage(view.slice());
-    android.cloudUpload(universe, place, xml, publish);
+    if ((title || notes) && android.cloudUploadNotes) {
+      android.cloudUploadNotes(universe, place, xml, publish, title, notes);
+    } else {
+      android.cloudUpload(universe, place, xml, publish);
+    }
   },
 };
 
@@ -202,8 +207,9 @@ window.rbxSaved = (ok, name, message, writable) =>
 window.rbxBack = () => app.rbx_back();
 window.rbxRecentsChanged = () => app.rbx_recents_changed();
 window.rbxCloudChanged = () => app.rbx_cloud_changed();
-window.rbxCloudUploaded = (ok, version, message) =>
-  app.rbx_cloud_uploaded(!!ok, Number(version) || 0, message || "");
+// `notesError`: why the version's notes weren't saved (the upload was).
+window.rbxCloudUploaded = (ok, version, message, notesError) =>
+  app.rbx_cloud_uploaded(!!ok, Number(version) || 0, message || "", notesError || "");
 // A downloaded place is waiting at /doc/current.
 window.rbxOpenCloud = async (name, universe, place) => {
   app.rbx_loading(name);

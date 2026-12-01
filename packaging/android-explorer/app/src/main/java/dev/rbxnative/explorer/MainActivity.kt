@@ -25,6 +25,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -644,19 +645,46 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun cloudUpload(universe: String, place: String, bytes: ByteArray, xml: Boolean, publish: Boolean) {
+    /**
+     * Uploads [bytes] to the place, then — when [title] or [description]
+     * isn't blank — gives the new version those notes. Notes that fail
+     * don't undo the upload: the page hears about them separately.
+     */
+    private fun cloudUpload(
+        universe: String,
+        place: String,
+        bytes: ByteArray,
+        xml: Boolean,
+        publish: Boolean,
+        title: String,
+        description: String,
+    ) {
         val account = active()
         if (account == null) {
-            js("rbxCloudUploaded(false, 0, ${quote(L.t("Аккаунт Roblox не подключён", "No Roblox account is connected"))})")
+            js("rbxCloudUploaded(false, 0, ${quote(L.t("Аккаунт Roblox не подключён", "No Roblox account is connected"))}, '')")
             return
         }
         net.execute {
-            val result = runCatching { RobloxCloud(account.secret, account.isCookie).upload(universe, place, bytes, xml, publish) }
+            val cloud = RobloxCloud(account.secret, account.isCookie)
+            val result = runCatching { cloud.upload(universe, place, bytes, xml, publish) }
             result.fold(
-                onSuccess = { js("rbxCloudUploaded(true, $it, '')") },
+                onSuccess = { uploaded ->
+                    var version = uploaded
+                    var notesError = ""
+                    if (title.isNotBlank() || description.isNotBlank()) {
+                        runCatching { cloud.saveNotes(place, version, title.trim(), description.trim()) }.fold(
+                            onSuccess = { version = it },
+                            onFailure = {
+                                Log.w(TAG, "notes $place", it)
+                                notesError = it.message ?: it.toString()
+                            },
+                        )
+                    }
+                    js("rbxCloudUploaded(true, $version, '', ${quote(notesError)})")
+                },
                 onFailure = {
                     Log.w(TAG, "upload $place", it)
-                    js("rbxCloudUploaded(false, 0, ${quote(it.message ?: it.toString())})")
+                    js("rbxCloudUploaded(false, 0, ${quote(it.message ?: it.toString())}, '')")
                 },
             )
         }
@@ -808,7 +836,16 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun copy(text: String) = runOnUiThread {
             val clipboard = getSystemService(ClipboardManager::class.java)
-            clipboard?.setPrimaryClip(ClipData.newPlainText("RobloxExplorer", text))
+            // A whole long script can be more than the system clipboard
+            // takes in one go (about a megabyte): say so instead of crashing.
+            runCatching { clipboard?.setPrimaryClip(ClipData.newPlainText("RobloxExplorer", text)) }.onFailure {
+                Log.w(TAG, "copy ${text.length} chars", it)
+                Toast.makeText(
+                    this@MainActivity,
+                    L.t("Слишком много текста для буфера обмена — выделите часть", "Too much text for the clipboard — select a part"),
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
         }
 
         @JavascriptInterface
@@ -856,10 +893,15 @@ class MainActivity : Activity() {
 
         /** Uploads what `saveBegin`/`saveChunk` staged. */
         @JavascriptInterface
-        fun cloudUpload(universe: String, place: String, xml: Boolean, publish: Boolean) {
+        fun cloudUpload(universe: String, place: String, xml: Boolean, publish: Boolean) =
+            cloudUploadNotes(universe, place, xml, publish, "", "")
+
+        /** [cloudUpload], then the new version gets a name and notes. */
+        @JavascriptInterface
+        fun cloudUploadNotes(universe: String, place: String, xml: Boolean, publish: Boolean, title: String, description: String) {
             val bytes = saveBuffer.toByteArray()
             saveBuffer = ByteArrayOutputStream()
-            runOnUiThread { this@MainActivity.cloudUpload(universe, place, bytes, xml, publish) }
+            runOnUiThread { this@MainActivity.cloudUpload(universe, place, bytes, xml, publish, title, description) }
         }
     }
 

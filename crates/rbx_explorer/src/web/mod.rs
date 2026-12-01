@@ -8,6 +8,7 @@
 //! recent files, tint the system bars. It calls back into the exported
 //! `rbx_*` functions below.
 
+mod cloudsave;
 mod desk;
 mod dom;
 mod editing;
@@ -23,7 +24,7 @@ use web_sys::{Element, Event, KeyboardEvent, MouseEvent};
 
 use crate::cloud::{place_file_name, place_id_from, CloudState, CloudTarget, CloudView, Section};
 use crate::complete::{api::Api, complete_in, Completion, World};
-use crate::document::{script_kind, Document, Format, Kind, ScriptKind};
+use crate::document::{script_kind, Document, Format, ScriptKind};
 use crate::explorer::{all_scripts, path_names, Explorer};
 use crate::history::History;
 use crate::i18n::Lang;
@@ -74,7 +75,15 @@ extern "C" {
     #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudOpen)]
     fn cloud_open(universe: &str, place: &str, name: &str);
     #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudUpload)]
-    fn cloud_upload(universe: &str, place: &str, bytes: &[u8], xml: bool, publish: bool);
+    fn cloud_upload(
+        universe: &str,
+        place: &str,
+        bytes: &[u8],
+        xml: bool,
+        publish: bool,
+        title: &str,
+        notes: &str,
+    );
     /// Signs in on roblox.com, in the host's own browser window.
     #[wasm_bindgen(js_namespace = rbxHost, js_name = cloudLogin)]
     fn cloud_login();
@@ -153,8 +162,10 @@ struct App {
     accounts_before: usize,
     /// A place being downloaded: where it goes once it arrives.
     cloud_loading: Option<CloudTarget>,
-    /// An upload in flight: format, size, whether it publishes, then what.
-    pending_cloud: Option<(Format, usize, bool, AfterSave)>,
+    /// An upload in flight.
+    pending_cloud: Option<cloudsave::Upload>,
+    /// "Save as" / "publish as" in progress: picking the place.
+    pick: Option<cloudsave::Pick>,
     /// The autocomplete strip, while it shows: the suggestions, the caret
     /// they are for, and the chip Tab takes.
     completion: Option<(Completion, usize, usize)>,
@@ -246,6 +257,7 @@ pub fn start() {
         accounts_before: 0,
         cloud_loading: None,
         pending_cloud: None,
+        pick: None,
         completion: None,
         complete_on: dom::storage_get("complete").as_deref() != Some("off"),
         clipboard: None,
@@ -297,6 +309,19 @@ pub fn rbx_loading(name: String) {
         app.screen = Screen::Loading;
         app.set_screen(&ui::loading(&name));
     });
+}
+
+/// The first and last line (1-based) of the editor's selection, or the
+/// caret's line twice.
+fn editor_selection_lines(editor: &mut Editor) -> (usize, usize) {
+    editor.sync_selection();
+    let (start, end) = editor.selection();
+    let last = if end > start && editor.text[..end].ends_with('\n') {
+        end - 1
+    } else {
+        end
+    };
+    (editor.line_at(start), editor.line_at(last.max(start)))
 }
 
 /// A file arrived. `writable`: whether a plain "save" can write it back.
@@ -362,13 +387,16 @@ pub fn rbx_cloud_changed() {
         if matches!(app.screen, Screen::Home | Screen::Cloud) && app.overlay != Overlay::Dialog {
             app.render();
         }
+        app.pick_cloud_changed();
     });
 }
 
-/// An upload to Roblox finished. `version`: the place's new version number.
+/// An upload to Roblox finished. `version`: the place's new version number;
+/// `notes_error`: why the version's name and notes didn't stick (the
+/// upload itself did), empty when they did or there were none.
 #[wasm_bindgen]
-pub fn rbx_cloud_uploaded(ok: bool, version: f64, message: String) {
-    with_app(|app| app.cloud_uploaded(ok, version, &message));
+pub fn rbx_cloud_uploaded(ok: bool, version: f64, message: String, notes_error: Option<String>) {
+    with_app(|app| app.cloud_uploaded(ok, version, &message, notes_error.as_deref().unwrap_or("")));
 }
 
 /// A save finished. `name` is the file's name now (a "save as" may rename);
@@ -1000,10 +1028,6 @@ impl App {
         self.snack(message);
     }
 
-    // ---- Roblox ----------------------------------------------------------
-
-    /// Sends the document to its place as a new version: saved (only
-    /// Studio sees it) or published (new servers run it).
     /// Runs action `act` on `referent`, as its sheet's chip would.
     fn act_on(&mut self, act: &str, referent: Ref) {
         if let Ok(button) = dom::document().create_element("button") {
@@ -1019,85 +1043,7 @@ impl App {
         }
     }
 
-    fn upload(&mut self, publish: bool, after: AfterSave) {
-        let (Some(document), Some(target)) = (self.document.as_ref(), self.cloud_target.as_ref())
-        else {
-            return;
-        };
-        if self.pending_cloud.is_some() {
-            self.snack(tr!(
-                "Уже отправляю — подождите",
-                "Already uploading — please wait"
-            ));
-            return;
-        }
-        if document.kind() == Kind::Model {
-            self.snack(tr!(
-                "Модель нельзя сохранить как плейс",
-                "A model can't be saved as a place"
-            ));
-            return;
-        }
-        let format = document.format();
-        match document.encode(format) {
-            Ok(bytes) => {
-                self.pending_cloud = Some((format, bytes.len(), publish, after));
-                let (universe, place) = (target.universe.clone(), target.place.clone());
-                self.snack(if publish {
-                    tr!("Публикую в Roblox…", "Publishing to Roblox…")
-                } else {
-                    tr!("Сохраняю в Roblox…", "Saving to Roblox…")
-                });
-                cloud_upload(&universe, &place, &bytes, format == Format::Xml, publish);
-            }
-            Err(err) => self.snack(&trf!(
-                "Не удалось собрать файл: {err}",
-                "Couldn't build the file: {err}"
-            )),
-        }
-    }
-
-    fn cloud_uploaded(&mut self, ok: bool, version: f64, message: &str) {
-        let Some((format, length, publish, after)) = self.pending_cloud.take() else {
-            return;
-        };
-        if !ok {
-            // The "sending…" note is stale under the dialog.
-            if let Some(timer) = self.snack_timer.take() {
-                dom::clear_timeout(timer);
-            }
-            dom::set_html("snack", "");
-            self.show_dialog(&ui::dialog(
-                Some(s::CLOUD_OFF),
-                if publish {
-                    tr!("Не удалось опубликовать", "Couldn't publish")
-                } else {
-                    tr!("Не удалось сохранить в Roblox", "Couldn't save to Roblox")
-                },
-                &trf!("{}<br><br>Правки остались в приложении — можно попробовать ещё раз или сохранить копию в файл.", "{}<br><br>Your edits are still in the app — try again or save a copy to a file.",
-                    ui::esc(message)
-                ),
-                &[("dismiss", tr!("Понятно", "OK"), "text"), ("save-as", tr!("Сохранить копию", "Save a copy"), "text")],
-            ));
-            return;
-        }
-        let name = self
-            .document
-            .as_ref()
-            .map(|document| document.name().to_string())
-            .unwrap_or_default();
-        let what = if publish {
-            tr!("Опубликовано", "Published")
-        } else {
-            tr!("Сохранено в Roblox", "Saved to Roblox")
-        };
-        let message = if version > 0.0 {
-            trf!("{what} · версия {version}", "{what} · version {version}")
-        } else {
-            what.to_string()
-        };
-        self.mark_saved(&name, format, length, after, &message);
-    }
+    // ---- Roblox ----------------------------------------------------------
 
     fn open_cloud_place(&mut self, universe: &str, place: &str) {
         let name = self.cloud.place(universe, place).map_or_else(
@@ -1145,6 +1091,7 @@ impl App {
     fn close_document(&mut self) {
         let from_cloud = self.cloud_target.take().is_some();
         self.pending_cloud = None;
+        self.pick = None;
         self.document = None;
         self.editor = None;
         self.histories.clear();
@@ -1424,6 +1371,13 @@ impl App {
         self.show_snack(message, None);
     }
 
+    fn clear_snack(&mut self) {
+        if let Some(timer) = self.snack_timer.take() {
+            dom::clear_timeout(timer);
+        }
+        dom::set_html("snack", "");
+    }
+
     fn snack_action(&mut self, message: &str, act: &str, label: &str) {
         self.show_snack(message, Some((act, label)));
     }
@@ -1433,12 +1387,33 @@ impl App {
             dom::clear_timeout(timer);
         }
         dom::set_html("snack", &ui::snackbar(message, action));
-        let lift = if self.screen == Screen::Doc && !self.desktop {
-            "80px"
+        let lift = if self.desktop {
+            "0px".to_string()
+        } else if self.screen == Screen::Doc {
+            "80px".to_string()
+        } else if self.screen == Screen::Editor {
+            // Above the key bar (and the suggestions over it), so a note
+            // never covers the keys the user is pressing.
+            let top = ["suggest", "keys"]
+                .iter()
+                .filter_map(|id| dom::html_by_id(id))
+                .filter(|element| !element.hidden())
+                .map(|element| element.get_bounding_client_rect().top())
+                .fold(f64::INFINITY, f64::min);
+            let height = dom::window()
+                .inner_height()
+                .ok()
+                .and_then(|height| height.as_f64())
+                .unwrap_or(0.0);
+            if top.is_finite() && height > top {
+                format!("{}px", (height - top - 8.0).max(0.0).round())
+            } else {
+                "0px".to_string()
+            }
         } else {
-            "0px"
+            "0px".to_string()
         };
-        dom::set_style_id("snack", "--snack-lift", lift);
+        dom::set_style_id("snack", "--snack-lift", &lift);
         self.snack_timer = Some(dom::timeout(3200, || {
             dom::set_html("snack", "");
             with_app(|app| app.snack_timer = None);
@@ -1718,6 +1693,122 @@ impl App {
         }
     }
 
+    /// The key bar's selection keys and "copy the whole script". Copies
+    /// take the editor's own text through the host, so they hold every
+    /// selected line, not just what the screen shows.
+    fn selection_key(&mut self, key: &str) {
+        self.hide_completion();
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let message: String = match key {
+            "mark" => {
+                if editor.mark() {
+                    let (start, end) = editor_selection_lines(editor);
+                    trf!(
+                        "Выделены строки {start}–{end} — нажмите «Копировать»",
+                        "Lines {start}–{end} selected — tap “Copy”"
+                    )
+                } else {
+                    tr!(
+                        "Начало отмечено. Прокрутите, коснитесь конца и снова нажмите эту кнопку",
+                        "Start marked. Scroll, tap where it ends and press this key again"
+                    )
+                    .to_string()
+                }
+            }
+            "all" => {
+                editor.select_all();
+                trf!(
+                    "Выделен весь скрипт · {}",
+                    "Whole script selected · {}",
+                    plural(editor.line_count(), "строка", "строки", "строк")
+                )
+            }
+            "copy" => match editor.selected_text().map(str::to_string) {
+                Some(text) => {
+                    copy(&text);
+                    let lines = text.lines().count().max(1);
+                    trf!(
+                        "Скопировано: {}",
+                        "Copied: {}",
+                        plural(lines, "строка", "строки", "строк")
+                    )
+                }
+                None => {
+                    copy(&editor.text);
+                    trf!(
+                        "Ничего не выделено — скопирован весь скрипт ({})",
+                        "Nothing selected — copied the whole script ({})",
+                        plural(editor.line_count(), "строка", "строки", "строк")
+                    )
+                }
+            },
+            "copy-all" => {
+                copy(&editor.text);
+                trf!(
+                    "Скопирован весь скрипт · {}",
+                    "Copied the whole script · {}",
+                    plural(editor.line_count(), "строка", "строки", "строк")
+                )
+            }
+            _ => return,
+        };
+        let marking = editor.anchor.is_some();
+        dom::toggle_class("k-mark", "on", marking);
+        self.snack(&message);
+    }
+
+    fn select_lines_dialog(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let lines = editor.line_count();
+        let (from, to) = editor_selection_lines(editor);
+        self.show_dialog(&ui::dialog(
+            None,
+            tr!("Выделить строки", "Select lines"),
+            &trf!(
+                "<div class=\"field-grid\"><label class=\"field\"><input id=\"sel-from\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"{lines}\" value=\"{from}\" enterkeyhint=\"next\"><span class=\"lbl\">С строки</span></label><label class=\"field\"><input id=\"sel-to\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"{lines}\" value=\"{to}\"><span class=\"lbl\">По строку</span></label></div><div class=\"notes-opt\">Всего строк: {lines}. Потом — «Копировать» на панели под кодом.</div>",
+                "<div class=\"field-grid\"><label class=\"field\"><input id=\"sel-from\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"{lines}\" value=\"{from}\" enterkeyhint=\"next\"><span class=\"lbl\">From line</span></label><label class=\"field\"><input id=\"sel-to\" type=\"number\" inputmode=\"numeric\" min=\"1\" max=\"{lines}\" value=\"{to}\"><span class=\"lbl\">To line</span></label></div><div class=\"notes-opt\">{lines} lines in all. Then tap “Copy” on the bar under the code.</div>"
+            ),
+            &[
+                ("dismiss", tr!("Отмена", "Cancel"), "text"),
+                ("select-lines-ok", tr!("Выделить", "Select"), "text"),
+            ],
+        ));
+        if let Some(input) = dom::input("sel-from") {
+            let _ = input.focus();
+            input.select();
+        }
+    }
+
+    fn select_lines(&mut self) {
+        let read = |id: &str| {
+            dom::input(id)
+                .and_then(|input| input.value().trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        let (from, to) = (read("sel-from"), read("sel-to"));
+        self.close_overlay();
+        if from == 0 || to == 0 {
+            return;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        editor.select_lines(from, to);
+        if let Some(textarea) = dom::textarea("ta") {
+            let _ = textarea.focus();
+        }
+        dom::toggle_class("k-mark", "on", false);
+        let (start, end) = editor_selection_lines(editor);
+        self.snack(&trf!(
+            "Выделены строки {start}–{end}",
+            "Lines {start}–{end} selected"
+        ));
+    }
+
     fn revert_script(&mut self) {
         self.close_overlay();
         let (Some(document), Some(editor)) = (self.document.as_mut(), self.editor.as_mut()) else {
@@ -1899,34 +1990,10 @@ impl App {
                     self.open_cloud_place(&universe, &place);
                 }
             }
-            "cloud-save" => {
-                self.close_overlay();
-                self.upload(false, AfterSave::Nothing);
-            }
-            "cloud-publish" => {
-                let name = self
-                    .cloud_target
-                    .as_ref()
-                    .map(|target| target.name.clone())
-                    .unwrap_or_default();
-                self.show_dialog(&ui::dialog(
-                    Some(s::PUBLISH),
-                    tr!("Опубликовать?", "Publish?"),
-                    &trf!("«{}» станет новой опубликованной версией: её получат новые серверы игры. Уже запущенные серверы доработают на старой.{}", "“{}” becomes the new published version: new game servers get it. Running servers finish on the old one.{}",
-                        ui::esc(name.trim_end_matches(".rbxl")),
-                        if self.cloud_target.as_ref().is_some_and(|t| t.publish_only) {
-                            tr!("<br><br>При входе через roblox.com Roblox сохраняет плейс только публикацией. Чтобы сохранять без публикации, подключите API-ключ.", "<br><br>With a roblox.com sign-in, Roblox saves a place only by publishing. To save without publishing, connect an API key.")
-                        } else {
-                            ""
-                        }
-                    ),
-                    &[("dismiss", tr!("Отмена", "Cancel"), "text"), ("cloud-publish-ok", tr!("Опубликовать", "Publish"), "filled")],
-                ));
-            }
-            "cloud-publish-ok" => {
-                self.close_overlay();
-                self.upload(true, AfterSave::Nothing);
-            }
+            "cloud-save" | "cloud-save-notes" | "cloud-notes-ok" | "cloud-publish"
+            | "cloud-publish-ok" | "cloud-save-as" | "cloud-publish-as" | "cloud-pick"
+            | "cloud-pick-back" | "cloud-pick-group" | "cloud-pick-id" | "cloud-pick-id-ok"
+            | "cloud-as-ok" => self.cloud_save_act(act, element),
             "recent" => {
                 if let Some(id) = element.get_attribute("data-id") {
                     open_recent(&id);
@@ -1970,14 +2037,11 @@ impl App {
             }
             "doc-menu" => {
                 let all = self.explorer.all_services();
-                let cloud = self.cloud_target.is_some();
-                let can_save = self
-                    .cloud_target
-                    .as_ref()
-                    .is_some_and(|target| !target.publish_only);
-                self.show_menu(&[
-                    can_save.then_some(("cloud-save", s::CLOUD_UPLOAD, tr!("Сохранить в Roblox", "Save to Roblox"), "")),
-                    cloud.then_some(("cloud-publish", s::PUBLISH, tr!("Опубликовать", "Publish"), "")),
+                let mut items = self.cloud_menu_items();
+                if !items.is_empty() {
+                    items.push(None);
+                }
+                items.extend([
                     Some(("save-as", s::SAVE_AS, tr!("Сохранить копию…", "Save a copy…"), "")),
                     None,
                     Some((
@@ -1995,6 +2059,7 @@ impl App {
                     None,
                     Some(("close-doc", s::CLOSE, tr!("Закрыть файл", "Close file"), "")),
                 ]);
+                self.show_menu(&items);
             }
             "save-as" => {
                 self.save_as_format = self
@@ -2163,6 +2228,14 @@ impl App {
                 }
                 self.after_edit();
             }
+            "key" if matches!(
+                element.get_attribute("data-key").as_deref(),
+                Some("mark" | "all" | "copy")
+            ) =>
+            {
+                let key = element.get_attribute("data-key").unwrap_or_default();
+                self.selection_key(&key);
+            }
             "key" => {
                 let mut typed = false;
                 if let Some(editor) = self.editor.as_mut() {
@@ -2211,6 +2284,9 @@ impl App {
                 let size_label = format!("{size} px");
                 let mut items = vec![
                     Some(("goto", s::FORMAT_LIST_NUMBERED, tr!("Перейти к строке…", "Go to line…"), "")),
+                    Some(("select-lines", s::SELECT_ALL, tr!("Выделить строки…", "Select lines…"), "")),
+                    Some(("copy-all", s::CONTENT_COPY, tr!("Копировать весь скрипт", "Copy the whole script"), "")),
+                    None,
                     Some(("font-up", s::TEXT_INCREASE, tr!("Крупнее", "Larger"), &size_label)),
                     Some(("font-down", s::TEXT_DECREASE, tr!("Мельче", "Smaller"), "")),
                     Some((
@@ -2225,17 +2301,19 @@ impl App {
                     Some(("revert", s::RESTART, tr!("Отменить все правки", "Revert all edits"), "")),
                     None,
                 ];
-                if let Some(target) = self.cloud_target.as_ref() {
-                    if !target.publish_only {
-                        items.push(Some(("cloud-save", s::CLOUD_UPLOAD, tr!("Сохранить в Roblox", "Save to Roblox"), "")));
-                    }
-                    items.push(Some(("cloud-publish", s::PUBLISH, tr!("Опубликовать", "Publish"), "")));
-                } else {
+                if self.cloud_target.is_none() {
                     items.push(Some(("save", s::SAVE, tr!("Сохранить файл", "Save file"), "")));
                 }
+                items.extend(self.cloud_menu_items());
                 self.show_menu(&items);
             }
             "goto" => self.go_to_line_dialog(),
+            "select-lines" => self.select_lines_dialog(),
+            "select-lines-ok" => self.select_lines(),
+            "copy-all" => {
+                self.close_overlay();
+                self.selection_key("copy-all");
+            }
             "goto-ok" => self.go_to_line(),
             "font-up" | "font-down" => {
                 self.close_overlay();
@@ -2319,6 +2397,7 @@ impl App {
             return;
         }
         match id {
+            "v-title" | "v-notes" => dom::set_hidden("v-error", true),
             "q" => {
                 let value = dom::input("q")
                     .map(|input| input.value())
@@ -2564,6 +2643,26 @@ impl App {
             }
             "cloud-place" if name == "Enter" => {
                 self.add_place();
+                true
+            }
+            "pick-place" if name == "Enter" => {
+                self.act_by_name("cloud-pick-id-ok");
+                true
+            }
+            "v-title" if name == "Enter" => {
+                if let Some(notes) = dom::textarea("v-notes") {
+                    let _ = notes.focus();
+                }
+                true
+            }
+            "sel-from" if name == "Enter" => {
+                if let Some(to) = dom::input("sel-to") {
+                    let _ = to.focus();
+                }
+                true
+            }
+            "sel-to" if name == "Enter" => {
+                self.select_lines();
                 true
             }
             "goto" if name == "Enter" => {

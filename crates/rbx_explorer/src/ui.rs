@@ -1228,15 +1228,32 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
     out.push_str(&code_box(false));
     out.push_str(tr!("<div class=\"suggest\" id=\"suggest\" role=\"listbox\" aria-label=\"Подсказки\" hidden></div>", "<div class=\"suggest\" id=\"suggest\" role=\"listbox\" aria-label=\"Suggestions\" hidden></div>"));
     out.push_str("<div class=\"keys\" id=\"keys\">");
-    let keys: [(&str, String, &str); 3] = [
-        ("tab", icon(s::KEYBOARD_TAB), " accent wide"),
-        ("left", icon(s::ARROW_LEFT), ""),
-        ("right", icon(s::ARROW_RIGHT), ""),
+    let keys: [(&str, &str, &str, &str); 6] = [
+        (
+            "tab",
+            s::KEYBOARD_TAB,
+            " accent wide",
+            tr!("Отступ", "Indent"),
+        ),
+        ("left", s::ARROW_LEFT, "", tr!("Влево", "Left")),
+        ("right", s::ARROW_RIGHT, "", tr!("Вправо", "Right")),
+        // Selecting more than a screen: mark the start, scroll, tap the
+        // end, mark again; then copy (the whole script when nothing is
+        // selected). The copy takes the editor's text, not the screen's.
+        (
+            "mark",
+            s::TEXT_SELECT_START,
+            "",
+            tr!("Начало / конец выделения", "Selection start / end"),
+        ),
+        ("all", s::SELECT_ALL, "", tr!("Выделить всё", "Select all")),
+        ("copy", s::CONTENT_COPY, "", tr!("Копировать", "Copy")),
     ];
-    for (key, label, class) in keys {
+    for (key, path, class, label) in keys {
         let _ = write!(
             out,
-            "<button class=\"key{class}\" data-act=\"key\" data-key=\"{key}\">{label}</button>"
+            "<button class=\"key{class}\" id=\"k-{key}\" data-act=\"key\" data-key=\"{key}\" aria-label=\"{label}\" title=\"{label}\">{}</button>",
+            icon(path)
         );
     }
     for text in [
@@ -1378,7 +1395,8 @@ pub type MenuItem<'a> = (&'a str, &'a str, &'a str, &'a str);
 /// A dropdown menu anchored at the top right, below the app bar.
 pub fn menu(items: &[Option<MenuItem<'_>>], top: f64) -> String {
     let mut out = format!(
-        "<div class=\"menu-catcher\" data-act=\"dismiss\"></div><div class=\"menu\" style=\"top:{top}px;right:8px\">"
+        "<div class=\"menu-catcher\" data-act=\"dismiss\"></div><div class=\"menu\" style=\"top:{top}px;right:8px;max-height:calc(100dvh - {}px)\">",
+        top + 8.0
     );
     for item in items {
         match item {

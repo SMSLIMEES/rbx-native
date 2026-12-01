@@ -21,6 +21,7 @@ pub mod highlight;
 pub mod history;
 pub mod icons;
 pub mod props;
+pub mod save_ui;
 pub mod settings;
 pub mod textops;
 pub mod ui;

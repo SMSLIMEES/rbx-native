@@ -27,6 +27,11 @@ pub fn textarea(id: &str) -> Option<HtmlTextAreaElement> {
     by_id(id).and_then(|element| element.dyn_into().ok())
 }
 
+/// The first element matching CSS `selector`.
+pub fn query(selector: &str) -> Option<Element> {
+    document().query_selector(selector).ok().flatten()
+}
+
 pub fn set_html(id: &str, html: &str) {
     if let Some(element) = by_id(id) {
         element.set_inner_html(html);

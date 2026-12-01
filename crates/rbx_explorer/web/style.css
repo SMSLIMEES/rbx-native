@@ -431,15 +431,35 @@ svg.i.xs { width: 16px; height: 16px; }
 .field input:focus { border: 2px solid var(--primary); padding: 0 15px; }
 .field .lbl { position: absolute; left: 12px; top: -8px; padding: 0 4px; font-size: 12px; line-height: 16px; background: var(--surface-container-high); color: var(--on-surface-variant); }
 .field input:focus + .lbl { color: var(--primary); }
+.field textarea { display: block; width: 100%; min-height: 96px; max-height: 40vh; resize: vertical; border-radius: 4px; border: 1px solid var(--outline);
+  background: none; padding: 14px 16px; font: inherit; font-size: 16px; line-height: 22px; letter-spacing: 0.25px; color: var(--on-surface);
+  outline: 0; user-select: text; -webkit-user-select: text; }
+.field textarea:focus { border: 2px solid var(--primary); padding: 13px 15px; }
+.field textarea:focus + .lbl { color: var(--primary); }
+.dialog .field + .field { margin-top: 20px; }
+.notes-opt { margin: 16px 0 4px; }
+/* "Save as" / "publish as": every place, by game. */
+.dialog.wide { width: min(100%, 440px); }
+.pl-intro { margin-bottom: 8px; }
+.pl { margin: 0 -24px; border-top: 1px solid var(--outline-variant); border-bottom: 1px solid var(--outline-variant); }
+.pl-head { position: sticky; top: -1px; z-index: 1; background: var(--surface-container-high); display: flex; align-items: center; gap: 8px; padding: 16px 24px 4px; font-size: 14px; font-weight: 500; color: var(--primary); }
+.pl-head svg.i { width: 18px; height: 18px; }
+.pl-game { padding: 8px 24px 0; font-size: 12px; font-weight: 500; letter-spacing: 0.5px; color: var(--on-surface-variant); }
+.pl .li { padding: 8px 24px; border-radius: 0; }
+.pl .li.two { min-height: 64px; }
+.pl .li.here .lead { background: var(--primary); color: var(--on-primary); }
+.pl-empty { padding: 24px; text-align: center; }
+.pl-id { margin-top: 8px; align-self: flex-start; }
 
-.menu { position: fixed; z-index: 31; min-width: 200px; max-width: 280px; background: var(--surface-container); color: var(--on-surface);
+.menu { position: fixed; z-index: 31; min-width: 200px; max-width: min(312px, calc(100vw - 16px)); overflow-y: auto; overscroll-behavior: contain; background: var(--surface-container); color: var(--on-surface);
   border-radius: 4px; padding: 8px 0; box-shadow: 0 2px 6px 2px rgba(0,0,0,.15), 0 1px 2px rgba(0,0,0,.3);
   transform-origin: top right; animation: menu-in 240ms var(--ease-decel); }
 .menu.closing { animation: fade-out 120ms linear forwards; }
 @keyframes menu-in { from { opacity: 0; transform: scale(0.8, 0.5); } }
-.menu .mi { display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px; width: 100%; font-size: 14px; letter-spacing: 0.1px; text-align: left; }
+.menu .mi { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 6px 12px; line-height: 18px; width: 100%; font-size: 14px; letter-spacing: 0.1px; text-align: left; }
 .menu .mi svg { color: var(--on-surface-variant); }
-.menu .mi .tr { margin-left: auto; color: var(--on-surface-variant); }
+.menu .mi .tr { margin-left: auto; color: var(--on-surface-variant); white-space: nowrap; }
+.menu .mi svg { flex: none; }
 .menu .sep { height: 1px; background: var(--outline-variant); margin: 8px 0; }
 .menu-catcher { position: fixed; inset: 0; z-index: 30; }
 
@@ -496,6 +516,7 @@ svg.i.xs { width: 16px; height: 16px; }
   background: var(--surface-container-highest); color: var(--on-surface); font-family: var(--font-mono); font-size: 16px; font-weight: 500; }
 .key.wide { min-width: 52px; }
 .key.accent { background: var(--secondary-container); color: var(--on-secondary-container); }
+.key.on { background: var(--primary); color: var(--on-primary); }
 .key svg.i { width: 20px; height: 20px; }
 
 /* Autocomplete: a strip of chips right above the key row. */

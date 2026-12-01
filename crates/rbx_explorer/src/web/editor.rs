@@ -47,6 +47,9 @@ pub struct Editor {
     query: String,
     matches: Vec<(usize, usize)>,
     current: Option<usize>,
+    /// Where a selection marked with the key bar starts (bytes), until its
+    /// end is marked too.
+    pub anchor: Option<usize>,
 }
 
 impl Editor {
@@ -68,6 +71,7 @@ impl Editor {
             query: String::new(),
             matches: Vec::new(),
             current: None,
+            anchor: None,
         };
         editor.reindex();
         editor
@@ -346,6 +350,8 @@ impl Editor {
     }
 
     fn changed(&mut self) {
+        // A marked selection start is a byte offset into the old text.
+        self.anchor = None;
         let lines = self.starts.len();
         let columns = self.columns;
         self.reindex();
@@ -480,6 +486,91 @@ impl Editor {
         self.draw_caret_line();
         self.redraw_gutter_current();
         self.reveal_caret();
+    }
+
+    /// The selection in bytes, as last synced (start, end).
+    pub fn selection(&self) -> (usize, usize) {
+        self.selection
+    }
+
+    /// The selected text, read fresh from the textarea; `None` when
+    /// nothing is selected.
+    pub fn selected_text(&mut self) -> Option<&str> {
+        self.sync_selection();
+        let (start, end) = self.selection;
+        let (start, end) = (start.min(end), start.max(end).min(self.text.len()));
+        (start < end).then(|| &self.text[start..end])
+    }
+
+    /// Selects the whole script, leaving the scroll where it is.
+    pub fn select_all(&mut self) {
+        let end = self.text.len();
+        if let Some(textarea) = dom::textarea("ta") {
+            let _ = textarea.set_selection_range(0, utf16_of(&self.text, end) as u32);
+        }
+        self.selection = (0, end);
+        self.anchor = None;
+    }
+
+    /// Selects lines `first..=last` (1-based, either order), line breaks
+    /// included, and scrolls to the first.
+    pub fn select_lines(&mut self, first: usize, last: usize) {
+        let count = self.starts.len();
+        let (first, last) = (
+            first.min(last).clamp(1, count),
+            first.max(last).clamp(1, count),
+        );
+        let start = self.starts[first - 1];
+        let end = self.starts.get(last).copied().unwrap_or(self.text.len());
+        self.go_to_line(first);
+        if let Some(textarea) = dom::textarea("ta") {
+            let _ = textarea.set_selection_range(
+                utf16_of(&self.text, start) as u32,
+                utf16_of(&self.text, end) as u32,
+            );
+        }
+        self.selection = (start, end);
+        self.anchor = None;
+    }
+
+    /// The key bar's "mark" key. The first press remembers the caret as
+    /// where a selection starts; the second selects from there to the
+    /// caret, wherever the user has scrolled and tapped in between — the
+    /// way to select more than fits on a phone screen. Returns whether a
+    /// selection was made (`false`: the start was just marked).
+    pub fn mark(&mut self) -> bool {
+        self.sync_selection();
+        let caret = self.selection.1;
+        match self.anchor.take() {
+            Some(anchor) if anchor != caret => {
+                let (start, end) = (anchor.min(caret), anchor.max(caret));
+                if let Some(textarea) = dom::textarea("ta") {
+                    // Backward when the end was marked above the start, so
+                    // the caret stays where the user put it.
+                    let direction = if caret < anchor {
+                        "backward"
+                    } else {
+                        "forward"
+                    };
+                    let _ = textarea.set_selection_range_with_direction(
+                        utf16_of(&self.text, start) as u32,
+                        utf16_of(&self.text, end) as u32,
+                        direction,
+                    );
+                }
+                self.selection = (start, end);
+                true
+            }
+            _ => {
+                self.anchor = Some(self.selection.0.min(caret));
+                false
+            }
+        }
+    }
+
+    /// The line (1-based) of byte `offset`.
+    pub fn line_at(&self, offset: usize) -> usize {
+        line_of(&self.starts, offset) + 1
     }
 
     /// Scrolls so the caret (the selection's end) is in view.

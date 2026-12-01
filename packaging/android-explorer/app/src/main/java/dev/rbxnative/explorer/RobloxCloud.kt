@@ -379,6 +379,62 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
         return 0
     }
 
+    // ---- version notes ------------------------------------------------------
+
+    /**
+     * Gives version [version] of [place] a name and notes, as Studio's
+     * "Save to Roblox with Notes" does (its Version History endpoint). A
+     * [version] of 0 means "the newest one" — what a session upload made,
+     * since that upload doesn't say which number it got. Returns the
+     * version the notes went to.
+     *
+     * Roblox documents no Open Cloud way to do this: the endpoint is the one
+     * Studio itself calls, with the signed-in session. An API key is tried
+     * all the same and gets a clear message when Roblox refuses it.
+     */
+    fun saveNotes(place: String, version: Long, title: String, description: String): Long {
+        val number = if (version > 0) version else latestVersion(place)
+        val body = JSONObject()
+            .put("title", title.take(MAX_TITLE))
+            .put("description", description.take(MAX_DESCRIPTION))
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        val response = request(
+            "POST", "https://apis.roblox.com/place-version-history-api/v1/$place/version/$number/notes",
+            body = body, contentType = "application/json",
+        )
+        if (response.code !in 200..299) throw CloudError(notesFailure(response))
+        return number
+    }
+
+    /** The newest version of [place], from its version history. */
+    private fun latestVersion(place: String): Long {
+        val response = request("GET", "https://apis.roblox.com/place-version-history-api/v1/$place/history?pageSize=10")
+        if (response.code != 200) throw CloudError(notesFailure(response))
+        val versions = response.json().optJSONArray("placeVersions") ?: JSONArray()
+        var newest = 0L
+        for (index in 0 until versions.length()) {
+            newest = maxOf(newest, versions.optJSONObject(index)?.optLong("version", 0) ?: 0)
+        }
+        if (newest <= 0) throw CloudError(L.t("Roblox не показал номер новой версии.", "Roblox didn't show the new version's number."))
+        return newest
+    }
+
+    private fun notesFailure(response: Response): String = when (response.code) {
+        401, 403 -> if (cookie) {
+            L.t("Roblox не разрешил добавить заметки${detail(response)}.", "Roblox didn't allow adding notes${detail(response)}.")
+        } else {
+            L.t(
+                "Заметки к версиям Roblox принимает только при входе через roblox.com, не по API-ключу${detail(response)}.",
+                "Roblox only takes version notes with a roblox.com sign-in, not with an API key${detail(response)}.",
+            )
+        }
+        400 -> L.t("Roblox не принял заметки${detail(response)}. Возможно, текст не прошёл модерацию.", "Roblox didn't accept the notes${detail(response)}. Maybe the text didn't pass moderation.")
+        404 -> L.t("Roblox не нашёл эту версию${detail(response)}.", "Roblox didn't find this version${detail(response)}.")
+        429 -> L.t("Слишком много запросов к Roblox. Подождите минуту.", "Too many requests to Roblox. Wait a minute.")
+        else -> failure(response)
+    }
+
     // ---- HTTP ---------------------------------------------------------------
 
     private class Response(val code: Int, val body: ByteArray, val csrf: String = "") {
@@ -467,5 +523,9 @@ class RobloxCloud(private val secret: String, private val cookie: Boolean = fals
 
         /** Studio's publish takes larger places; Roblox's cap is 100 MB. */
         const val MAX_SESSION_UPLOAD = 100 * 1024 * 1024
+
+        /** Studio's limits for a version's name and notes. */
+        const val MAX_TITLE = 50
+        const val MAX_DESCRIPTION = 1000
     }
 }
