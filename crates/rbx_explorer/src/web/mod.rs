@@ -8,6 +8,7 @@
 //! recent files, tint the system bars. It calls back into the exported
 //! `rbx_*` functions below.
 
+mod desk;
 mod dom;
 mod editing;
 mod editor;
@@ -18,7 +19,7 @@ use std::collections::HashMap;
 use rbx_dom::Ref;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{Element, Event, KeyboardEvent};
+use web_sys::{Element, Event, KeyboardEvent, MouseEvent};
 
 use crate::cloud::{place_file_name, place_id_from, CloudState, CloudTarget, CloudView, Section};
 use crate::complete::{api::Api, complete_in, Completion, World};
@@ -28,7 +29,7 @@ use crate::history::History;
 use crate::i18n::Lang;
 use crate::icons::symbols as s;
 use crate::props::plural;
-use crate::ui::{self, Recent, Tab, ROW_HEIGHT};
+use crate::ui::{self, row_height, Recent, Tab};
 use editor::Editor;
 
 #[wasm_bindgen]
@@ -177,6 +178,20 @@ struct App {
     look: crate::settings::Look,
     /// The screen the settings were opened from.
     settings_from: Screen,
+    /// The desktop layout (see `desk`): three panes instead of screens.
+    desktop: bool,
+    /// The scripts open in tabs (desktop), in order.
+    tabs: Vec<Ref>,
+    /// Caret and scroll of the scripts in tabs that are not shown.
+    views: HashMap<Ref, editor::View>,
+    /// The tree row whose name is being edited in place.
+    renaming: Option<Ref>,
+    /// The object the Properties panel shows.
+    props_ref: Option<Ref>,
+    /// The mouse gesture under way (desktop).
+    gesture: desk::Gesture,
+    /// A drag just ended: the click that follows is swallowed.
+    just_dragged: bool,
 }
 
 thread_local! {
@@ -242,7 +257,15 @@ pub fn start() {
         drag_ref: None,
         look: crate::settings::Look::parse(&dom::storage_get("look").unwrap_or_default()),
         settings_from: Screen::Home,
+        desktop: desk::wants_desktop(),
+        tabs: Vec::new(),
+        views: HashMap::new(),
+        renaming: None,
+        props_ref: None,
+        gesture: desk::Gesture::None,
+        just_dragged: false,
     };
+    ui::set_desktop(app.desktop);
     // The language: the one picked in settings, else the page's guess from
     // the system (index.html sets `<html lang>` before the module loads).
     let lang = dom::storage_get("lang")
@@ -257,13 +280,6 @@ pub fn start() {
     crate::i18n::set_lang(lang);
     host_set_lang(lang.code());
     APP.with(|cell| *cell.borrow_mut() = Some(app));
-    ui::set_draggable(
-        dom::window()
-            .match_media("(hover: hover) and (pointer: fine)")
-            .ok()
-            .flatten()
-            .is_some_and(|query| query.matches()),
-    );
     install_listeners();
     with_app(|app| {
         app.apply_theme();
@@ -411,29 +427,6 @@ fn target_id(event: &Event) -> String {
         .unwrap_or_default()
 }
 
-/// The tree row an event is over, and its instance.
-fn drag_row(event: &Event) -> Option<(Element, Ref)> {
-    let target = event.target()?.dyn_into::<Element>().ok()?;
-    let row = target.closest(".node[data-ref]").ok().flatten()?;
-    let referent = row.get_attribute("data-ref")?.parse::<u32>().ok()?;
-    Some((row, Ref::new(referent)))
-}
-
-fn clear_drop_marks() {
-    clear_class("drop-into");
-}
-
-/// Removes `class` from every tree row that has it.
-fn clear_class(class: &str) {
-    while let Some(row) = dom::document()
-        .query_selector(&format!(".node.{class}"))
-        .ok()
-        .flatten()
-    {
-        let _ = row.class_list().remove_1(class);
-    }
-}
-
 fn install_listeners() {
     let document: web_sys::EventTarget = dom::document().into();
     let window: web_sys::EventTarget = dom::window().into();
@@ -454,6 +447,13 @@ fn install_listeners() {
                 event.prevent_default();
             }
         }
+        let (Some(mouse), Some(target)) = (
+            event.dyn_ref::<MouseEvent>(),
+            event.target().and_then(|t| t.dyn_into::<Element>().ok()),
+        ) else {
+            return;
+        };
+        with_app(|app| app.on_mouse_down(mouse, &target));
     });
 
     listen(&document, "input", false, |event| {
@@ -501,49 +501,60 @@ fn install_listeners() {
         }
     });
 
-    // Dragging a tree row onto another moves it there (mouse only, see
-    // `ui::set_draggable`).
-    listen(&document, "dragstart", false, |event| {
-        let Some((row, referent)) = drag_row(&event) else {
-            return;
-        };
-        with_app(|app| app.drag_ref = Some(referent));
-        let _ = row.class_list().add_1("dragging");
-        if let Some(data) = event
-            .dyn_ref::<web_sys::DragEvent>()
-            .and_then(web_sys::DragEvent::data_transfer)
-        {
-            let _ = data.set_data("text/plain", &referent.value().to_string());
-            data.set_effect_allowed("move");
+    // The desktop layout's mouse: dragging a tree row onto another moves
+    // it there; dragging a pane's edge resizes it. Plain mouse events
+    // rather than HTML drag and drop, which the Windows app's file drop
+    // would swallow.
+    listen(&document, "mousemove", false, |event| {
+        if let Some(mouse) = event.dyn_ref::<MouseEvent>() {
+            with_app(|app| app.on_mouse_move(mouse));
         }
     });
-    listen(&document, "dragover", false, |event| {
-        let dragging = with_app(|app| app.drag_ref).flatten();
-        let (Some(dragging), Some((row, target))) = (dragging, drag_row(&event)) else {
-            return;
-        };
-        clear_drop_marks();
-        if target != dragging {
+    listen(&document, "mouseup", false, |event| {
+        if let Some(mouse) = event.dyn_ref::<MouseEvent>() {
+            with_app(|app| app.on_mouse_up(mouse));
+        }
+    });
+    listen(&document, "click", true, |event| {
+        if with_app(|app| std::mem::take(&mut app.just_dragged)).unwrap_or(false) {
+            event.stop_propagation();
             event.prevent_default();
-            let _ = row.class_list().add_1("drop-into");
         }
     });
-    listen(&document, "drop", false, |event| {
-        let dragging = with_app(|app| app.drag_ref.take()).flatten();
-        clear_drop_marks();
-        let (Some(dragging), Some((_, target))) = (dragging, drag_row(&event)) else {
+    listen(&document, "dblclick", false, |event| {
+        let Some(target) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
             return;
         };
-        event.prevent_default();
-        event.stop_propagation();
-        if target != dragging {
-            with_app(|app| app.move_into(dragging, Some(target)));
+        with_app(|app| {
+            if app.desktop && app.screen == Screen::Doc {
+                app.on_double_click(&target);
+            }
+        });
+    });
+    // The middle button closes a tab, as in a browser.
+    listen(&document, "auxclick", false, |event| {
+        let Some(mouse) = event.dyn_ref::<MouseEvent>() else {
+            return;
+        };
+        if mouse.button() != 1 {
+            return;
+        }
+        let tab = event
+            .target()
+            .and_then(|t| t.dyn_into::<Element>().ok())
+            .and_then(|t| t.closest(".dtab[data-ref]").ok().flatten())
+            .and_then(|tab| tab.get_attribute("data-ref"))
+            .and_then(|value| value.parse::<u32>().ok());
+        if let Some(referent) = tab {
+            event.prevent_default();
+            with_app(|app| app.close_tab(Ref::new(referent)));
         }
     });
-    listen(&document, "dragend", false, |_| {
-        with_app(|app| app.drag_ref = None);
-        clear_drop_marks();
-        clear_class("dragging");
+    // Leaving the rename field keeps what was typed.
+    listen(&document, "focusout", false, |event| {
+        if target_id(&event) == "rn" {
+            with_app(App::commit_rename);
+        }
     });
 
     listen(&document, "scroll", true, |event| {
@@ -576,6 +587,9 @@ fn install_listeners() {
 
     listen(&window, "resize", false, |_| {
         with_app(|app| {
+            if app.update_layout() {
+                return;
+            }
             app.drawn_rows = (usize::MAX, 0);
             app.draw_tree();
             if let Some(editor) = app.editor.as_mut() {
@@ -678,6 +692,7 @@ impl App {
 
     fn open_settings(&mut self) {
         self.close_overlay();
+        self.remember_view();
         if self.screen != Screen::Settings {
             if self.screen == Screen::Doc {
                 if let Some(tree) = dom::html_by_id("tree") {
@@ -854,6 +869,10 @@ impl App {
                 self.selected = None;
                 self.editor = None;
                 self.histories.clear();
+                self.tabs.clear();
+                self.views.clear();
+                self.renaming = None;
+                self.props_ref = None;
                 self.tree_scroll = 0;
                 self.list_scroll = 0;
                 self.screen = Screen::Doc;
@@ -1129,6 +1148,9 @@ impl App {
         self.document = None;
         self.editor = None;
         self.histories.clear();
+        self.tabs.clear();
+        self.views.clear();
+        self.renaming = None;
         self.scripts.clear();
         self.explorer = Explorer::default();
         self.screen = if from_cloud {
@@ -1193,7 +1215,13 @@ impl App {
             Tab::Tree => self.explorer.query().to_string(),
             Tab::Scripts => self.script_query.clone(),
         };
-        let html = ui::document_screen(document, self.tab, &query, self.scripts.len());
+        let html = if self.desktop {
+            crate::desk_ui::desk_screen(document, self.tab, &query, self.scripts.len())
+        } else {
+            ui::document_screen(document, self.tab, &query, self.scripts.len())
+        };
+        self.remember_view();
+        self.renaming = None;
         self.set_screen(&html);
         match self.tab {
             Tab::Tree => {
@@ -1212,10 +1240,13 @@ impl App {
                 }
             }
         }
+        if self.desktop {
+            self.draw_desk_panes();
+        }
     }
 
     fn size_tree(&self) {
-        let height = self.explorer.rows().len() as f64 * ROW_HEIGHT + 24.0;
+        let height = self.explorer.rows().len() as f64 * row_height() + 24.0;
         dom::set_style_id("spacer", "height", &format!("{height}px"));
     }
 
@@ -1229,8 +1260,8 @@ impl App {
         };
         let top = f64::from(tree.scroll_top());
         let height = f64::from(tree.client_height()).max(400.0);
-        let first = (top / ROW_HEIGHT).floor() as usize;
-        let last = ((top + height) / ROW_HEIGHT).ceil() as usize;
+        let first = (top / row_height()).floor() as usize;
+        let last = ((top + height) / row_height()).ceil() as usize;
         let (drawn_start, drawn_end) = self.drawn_rows;
         if drawn_start != usize::MAX && first >= drawn_start && last <= drawn_end {
             return;
@@ -1252,7 +1283,7 @@ impl App {
     fn scroll_tree_to(&mut self, index: usize) {
         if let Some(tree) = dom::html_by_id("tree") {
             let height = f64::from(tree.client_height());
-            let y = index as f64 * ROW_HEIGHT - height / 2.0 + ROW_HEIGHT / 2.0;
+            let y = index as f64 * row_height() - height / 2.0 + row_height() / 2.0;
             tree.set_scroll_top(y.max(0.0) as i32);
         }
         self.drawn_rows = (usize::MAX, 0);
@@ -1296,6 +1327,10 @@ impl App {
     }
 
     fn select(&mut self, referent: Ref) {
+        if self.desktop && self.screen == Screen::Doc {
+            self.desk_select(referent);
+            return;
+        }
         self.selected = Some(referent);
         self.drawn_rows = (usize::MAX, 0);
         self.draw_tree();
@@ -1309,7 +1344,9 @@ impl App {
         self.selected = Some(referent);
         self.close_overlay();
         if self.screen != Screen::Doc || self.tab != Tab::Tree {
-            self.leave_editor();
+            if !self.desktop {
+                self.leave_editor();
+            }
             self.tab = Tab::Tree;
             self.screen = Screen::Doc;
             self.render_doc();
@@ -1323,9 +1360,18 @@ impl App {
         if let Some(index) = index {
             self.scroll_tree_to(index);
         }
+        if self.desktop {
+            self.props_ref = None;
+            self.desk_select(referent);
+        }
     }
 
     fn tap_row(&mut self, referent: Ref) {
+        if self.desktop {
+            // A click selects; the twisty or a double-click opens.
+            self.desk_select(referent);
+            return;
+        }
         let Some(document) = self.document.as_ref() else {
             return;
         };
@@ -1387,7 +1433,7 @@ impl App {
             dom::clear_timeout(timer);
         }
         dom::set_html("snack", &ui::snackbar(message, action));
-        let lift = if self.screen == Screen::Doc {
+        let lift = if self.screen == Screen::Doc && !self.desktop {
             "80px"
         } else {
             "0px"
@@ -1410,6 +1456,11 @@ impl App {
     // ---- the editor ----------------------------------------------------
 
     fn open_script(&mut self, referent: Ref) {
+        if self.desktop && self.screen == Screen::Doc {
+            self.close_overlay();
+            self.desk_select(referent);
+            return;
+        }
         let Some(document) = self.document.as_ref() else {
             return;
         };
@@ -1457,8 +1508,8 @@ impl App {
                 if let Some(index) = self.explorer.index_of(referent) {
                     let visible = dom::html_by_id("tree").is_some_and(|tree| {
                         let top = f64::from(tree.scroll_top());
-                        let y = index as f64 * ROW_HEIGHT;
-                        y >= top && y <= top + f64::from(tree.client_height()) - ROW_HEIGHT
+                        let y = index as f64 * row_height();
+                        y >= top && y <= top + f64::from(tree.client_height()) - row_height()
                     });
                     if !visible {
                         self.scroll_tree_to(index);
@@ -1474,10 +1525,18 @@ impl App {
         let (Some(document), Some(editor)) = (self.document.as_mut(), self.editor.as_ref()) else {
             return;
         };
+        let was_edited = document.is_edited(editor.referent);
         document.set_source(editor.referent, &editor.text);
         let edited = document.is_edited(editor.referent);
         dom::set_hidden("ed-dirty", !edited);
         self.update_editor_buttons();
+        if self.desktop && edited != was_edited {
+            // The tree's "edited" mark and the title's dot.
+            self.refresh_dirty();
+            self.draw_scripts_seg();
+            self.drawn_rows = (usize::MAX, 0);
+            self.draw_tree();
+        }
     }
 
     // ---- autocomplete ----------------------------------------------------
@@ -1513,8 +1572,12 @@ impl App {
                 dom::set_hidden("suggest", false);
                 if let Some(strip) = dom::html_by_id("suggest") {
                     strip.set_scroll_left(0);
+                    strip.set_scroll_top(0);
                 }
                 self.completion = Some((completion, caret, 0));
+                if self.desktop {
+                    self.place_popup();
+                }
             }
             None => self.hide_completion(),
         }
@@ -1542,6 +1605,10 @@ impl App {
             (*selected + count - 1) % count
         };
         dom::set_html("suggest", &ui::suggestions(completion, *selected));
+        if self.desktop {
+            self.scroll_popup();
+            return;
+        }
         if let Some(chip) =
             dom::by_id("suggest").and_then(|strip| strip.query_selector(".sg.on").ok().flatten())
         {
@@ -2040,6 +2107,16 @@ impl App {
                 }
             }
             "close-editor" => self.close_editor(),
+            "tab-open" => {
+                if let Some(referent) = referent {
+                    self.open_tab(referent);
+                }
+            }
+            "tab-close" => {
+                if let Some(referent) = referent {
+                    self.close_tab(referent);
+                }
+            }
             "undo" | "redo" => {
                 if let Some(editor) = self.editor.as_mut() {
                     if act == "undo" {
@@ -2308,7 +2385,55 @@ impl App {
                 self.hide_completion();
                 return true;
             }
+            if self.desktop && self.screen == Screen::Doc && self.overlay == Overlay::None {
+                return self.desk_escape(id);
+            }
             return self.back();
+        }
+        if id == "rn" {
+            if name == "Enter" {
+                self.commit_rename();
+                return true;
+            }
+            return false;
+        }
+        if self.desktop && self.screen == Screen::Doc && self.overlay == Overlay::None {
+            let lower = name.to_lowercase();
+            match (ctrl, lower.as_str()) {
+                (true, "w" | "ц") => {
+                    if let Some(referent) = self.editor.as_ref().map(|editor| editor.referent) {
+                        self.close_tab(referent);
+                    }
+                    return true;
+                }
+                (true, "pagedown") => {
+                    self.cycle_tab(true);
+                    return true;
+                }
+                (true, "pageup") => {
+                    self.cycle_tab(false);
+                    return true;
+                }
+                (true, "tab") => {
+                    self.cycle_tab(!key.shift_key());
+                    return true;
+                }
+                (true, " ") if id == "ta" => {
+                    // Suggestions on demand, as in an IDE.
+                    let complete_on = self.complete_on;
+                    self.complete_on = true;
+                    self.refresh_completion();
+                    self.complete_on = complete_on;
+                    return true;
+                }
+                (false, "f2") if !matches!(id, "ta" | "q" | "fq" | "fr") => {
+                    if let Some(selected) = self.selected {
+                        self.start_rename(selected);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
         }
         if ctrl && name.eq_ignore_ascii_case("s") && self.document.is_some() {
             self.save(AfterSave::Nothing);
@@ -2317,7 +2442,7 @@ impl App {
         // Undo and redo of object edits, outside text fields.
         let in_field = matches!(
             id,
-            "q" | "iq" | "mq" | "tx" | "pn" | "pc" | "ta" | "fq" | "rq"
+            "q" | "iq" | "mq" | "tx" | "pn" | "pc" | "ta" | "fq" | "fr" | "rq" | "rn"
         ) || id.starts_with("pf")
             || id.starts_with("set-");
         if ctrl && self.screen == Screen::Doc && !in_field {
@@ -2384,7 +2509,9 @@ impl App {
                             self.accept_completion(selected);
                             return true;
                         }
-                        "ArrowDown" | "ArrowUp" if key.alt_key() => {
+                        // On a computer the plain arrows walk the list
+                        // (Alt+arrows on a phone's keyboard).
+                        "ArrowDown" | "ArrowUp" if key.alt_key() || self.desktop => {
                             self.move_completion(name == "ArrowDown");
                             return true;
                         }
@@ -2457,6 +2584,10 @@ impl App {
         match id {
             "tree" => {
                 self.draw_tree();
+                if self.renaming.is_some() && dom::by_id("rn").is_none() {
+                    // The row scrolled away (and was redrawn without it).
+                    self.renaming = None;
+                }
                 let scrolled = dom::html_by_id("tree").is_some_and(|tree| tree.scroll_top() > 0);
                 dom::toggle_class("toolbar", "scrolled", scrolled);
             }

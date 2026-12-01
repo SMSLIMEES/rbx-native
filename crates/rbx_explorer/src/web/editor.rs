@@ -21,6 +21,14 @@ const PAD_LEFT: f64 = 12.0;
 /// Lines drawn beyond the visible ones, so a fling shows no blank.
 const OVERSCAN: usize = 20;
 
+/// What a hidden editor tab remembers: selection (bytes) and the scroll
+/// of `.code` (top, left).
+#[derive(Clone, Copy, Default)]
+pub struct View {
+    pub selection: (usize, usize),
+    pub scroll: (i32, i32),
+}
+
 pub struct Editor {
     pub referent: Ref,
     pub text: String,
@@ -79,6 +87,54 @@ impl Editor {
             let _ = textarea.set_selection_range(0, 0);
         }
         self.apply_font(font_size);
+    }
+
+    /// Like [`Editor::mount`], but puts back the selection and scroll the
+    /// editor had when it was last shown (a desktop tab coming back).
+    pub fn mount_view(&mut self, font_size: f64, view: View) {
+        let length = self.text.len();
+        let selection = (view.selection.0.min(length), view.selection.1.min(length));
+        if let Some(textarea) = dom::textarea("ta") {
+            textarea.set_value(&self.text);
+            let _ = textarea.set_selection_range(
+                utf16_of(&self.text, selection.0) as u32,
+                utf16_of(&self.text, selection.1) as u32,
+            );
+        }
+        self.selection = selection;
+        self.caret_line = line_of(&self.starts, selection.1);
+        self.apply_font(font_size);
+        if let Some(code) = dom::html_by_id("code") {
+            code.set_scroll_top(view.scroll.0);
+            code.set_scroll_left(view.scroll.1);
+        }
+        self.draw(true);
+    }
+
+    /// The selection and scroll, to bring back with [`Editor::mount_view`].
+    pub fn view(&self) -> View {
+        View {
+            selection: self.selection,
+            scroll: dom::html_by_id("code")
+                .map_or((0, 0), |code| (code.scroll_top(), code.scroll_left())),
+        }
+    }
+
+    /// Where byte `offset` is drawn, in `#text-area` pixels: the left edge
+    /// of its column and the top of its line. Also the line height.
+    pub fn point_of(&self, offset: usize) -> (f64, f64, f64) {
+        let mut offset = offset.min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let line = line_of(&self.starts, offset);
+        let line_start = self.starts[line];
+        let column = visual_width(&self.text[line_start..offset], 0);
+        (
+            PAD_LEFT + column as f64 * self.char_width,
+            PAD_TOP + line as f64 * self.line_height,
+            self.line_height,
+        )
     }
 
     /// Applies a code font size, remeasures and redraws.

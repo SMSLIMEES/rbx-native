@@ -45,6 +45,9 @@ const MAX_RECENTS: usize = 12;
 /// The page's bridge: `window.Android`, forwarding to [`Host::handle`].
 const BRIDGE: &str = r#"
 (() => {
+  // A computer: the page lays out Explorer, scripts and Properties side by
+  // side (when the window is wide enough).
+  window.RBX_DESKTOP = true;
   const send = (cmd, ...args) => window.ipc.postMessage(JSON.stringify({ cmd, args }));
   const copyText = (text) => {
     const area = document.createElement("textarea");
@@ -115,7 +118,7 @@ fn main() {
     let window = WindowBuilder::new()
         .with_title(TITLE)
         .with_inner_size(LogicalSize::new(1180.0, 800.0))
-        .with_min_inner_size(LogicalSize::new(360.0, 520.0))
+        .with_min_inner_size(LogicalSize::new(480.0, 520.0))
         .with_window_icon(icon)
         .build(&event_loop)
         .expect("could not open the window");

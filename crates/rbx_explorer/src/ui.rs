@@ -16,8 +16,39 @@ use crate::highlight::{push_escaped, render_line, State};
 use crate::icons::{class_icon, icon, svg, symbols as s};
 use crate::props::{self, group_digits, human_bytes, plural, Value};
 
-/// Height of a tree row, matching `.node` in the stylesheet.
-pub const ROW_HEIGHT: f64 = 48.0;
+thread_local! {
+    /// Whether the page uses the desktop layout (a computer: Explorer,
+    /// code and Properties side by side, mouse-sized rows).
+    static DESKTOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Switches the markup between the phone and desktop layouts.
+pub fn set_desktop(on: bool) {
+    DESKTOP.with(|cell| cell.set(on));
+}
+
+pub fn desktop() -> bool {
+    DESKTOP.with(std::cell::Cell::get)
+}
+
+/// Height of a tree row, matching `.node` (and `.desk .node`) in the
+/// stylesheet.
+pub fn row_height() -> f64 {
+    if desktop() {
+        28.0
+    } else {
+        48.0
+    }
+}
+
+/// How far each tree level is indented, in pixels.
+fn indent() -> u32 {
+    if desktop() {
+        16
+    } else {
+        20
+    }
+}
 
 /// `text` escaped for HTML content and attributes.
 pub fn esc(text: &str) -> String {
@@ -573,13 +604,11 @@ pub fn doc_titles(document: &Document) -> String {
     )
 }
 
-/// The document screen's frame; the rows and list are filled in by
-/// [`tree_rows`] and [`script_list`].
-pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count: usize) -> String {
+/// The document's top app bar: close, the titles, undo and redo of
+/// object edits, save, the menu.
+pub(crate) fn doc_bar(document: &Document) -> String {
     let mut out = String::new();
-    out.push_str(
-        "<section class=\"screen\" data-screen=\"doc\"><header class=\"top-bar has-sub\">",
-    );
+    out.push_str("<header class=\"top-bar has-sub\">");
     out.push_str(&icon_btn(
         "close-doc",
         s::ARROW_BACK,
@@ -599,7 +628,15 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
     ));
     out.push_str(&icon_btn("save", s::SAVE, tr!("Сохранить", "Save"), ""));
     out.push_str(&icon_btn("doc-menu", s::MORE_VERT, tr!("Ещё", "More"), ""));
-    out.push_str("</header><div class=\"toolbar\" id=\"toolbar\">");
+    out.push_str("</header>");
+    out
+}
+
+/// The search field and the filter chips (filled in later) above the
+/// tree or the script list.
+pub(crate) fn doc_toolbar(tab: Tab, query: &str) -> String {
+    let mut out = String::new();
+    out.push_str("<div class=\"toolbar\" id=\"toolbar\">");
     let placeholder = match tab {
         Tab::Tree => tr!("Поиск по имени или классу", "Search by name or class"),
         Tab::Scripts => tr!("Поиск скрипта", "Find a script"),
@@ -617,6 +654,16 @@ pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count:
         icon(s::CLOSE)
     );
     out.push_str("<div class=\"chip-row\" id=\"chips\"></div></div>");
+    out
+}
+
+/// The document screen's frame; the rows and list are filled in by
+/// [`tree_rows`] and [`script_list`].
+pub fn document_screen(document: &Document, tab: Tab, query: &str, script_count: usize) -> String {
+    let mut out = String::new();
+    out.push_str("<section class=\"screen\" data-screen=\"doc\">");
+    out.push_str(&doc_bar(document));
+    out.push_str(&doc_toolbar(tab, query));
     match tab {
         Tab::Tree => {
             out.push_str(
@@ -722,16 +769,6 @@ fn marked_name(name: &str, query: &str) -> String {
     }
 }
 
-thread_local! {
-    /// Whether tree rows can be dragged onto each other (a mouse, not a
-    /// finger: on a phone a long press must not start a drag).
-    static DRAGGABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub fn set_draggable(on: bool) {
-    DRAGGABLE.with(|cell| cell.set(on));
-}
-
 /// The tree rows `range` of `explorer`, absolutely positioned.
 pub fn tree_rows(
     document: &Document,
@@ -768,14 +805,9 @@ pub fn tree_rows(
         };
         let _ = write!(
             out,
-            "<div class=\"node st{sel}\" style=\"top:{}px\" data-act=\"row\" data-ref=\"{referent}\"{}><span class=\"pill\"></span><span class=\"guides\" style=\"width:{}px\"></span>",
-            index as f64 * ROW_HEIGHT,
-            if DRAGGABLE.with(std::cell::Cell::get) {
-                " draggable=\"true\""
-            } else {
-                ""
-            },
-            u32::from(row.depth) * 20
+            "<div class=\"node st{sel}\" style=\"top:{}px\" data-act=\"row\" data-ref=\"{referent}\"><span class=\"pill\"></span><span class=\"guides\" style=\"width:{}px\"></span>",
+            index as f64 * row_height(),
+            u32::from(row.depth) * indent()
         );
         if row.has_children && !explorer.is_filtered() {
             let _ = write!(out, "{}", trf!("<button class=\"tw st{}\" data-act=\"twisty\" data-ref=\"{referent}\" aria-label=\"Развернуть\">{}</button>", "<button class=\"tw st{}\" data-act=\"twisty\" data-ref=\"{referent}\" aria-label=\"Expand\">{}</button>",
@@ -928,13 +960,38 @@ pub fn filter_scripts(
 /// The Properties bottom sheet of `referent`.
 /// `clipboard` names what a paste would add, if anything is copied.
 pub fn sheet(document: &Document, referent: Ref, clipboard: Option<&str>) -> String {
+    if document.dom().get(referent).is_none() {
+        return String::new();
+    }
+    format!(
+        "<div class=\"scrim\" data-act=\"close-sheet\"></div><div class=\"sheet\" id=\"sheet\"><div class=\"handle\"></div>{}</div>",
+        sheet_content(document, referent, clipboard, false)
+    )
+}
+
+/// The Properties panel of `referent` on the desktop layout: the sheet's
+/// content, at the right of the window instead of over it.
+pub fn props_panel(document: &Document, referent: Ref, clipboard: Option<&str>) -> String {
+    format!(
+        "<div class=\"sheet panel\" id=\"panel\">{}</div>",
+        sheet_content(document, referent, clipboard, true)
+    )
+}
+
+/// The sheet's head and scrolling body. `panel`: shown beside the tree
+/// (no close button, no "open script": the script is already open).
+fn sheet_content(
+    document: &Document,
+    referent: Ref,
+    clipboard: Option<&str>,
+    panel: bool,
+) -> String {
     let dom: &WeakDom = document.dom();
     let Some(instance) = dom.get(referent) else {
         return String::new();
     };
     let (glyph, family) = class_icon(instance.class());
     let mut out = String::new();
-    out.push_str("<div class=\"scrim\" data-act=\"close-sheet\"></div><div class=\"sheet\" id=\"sheet\"><div class=\"handle\"></div>");
     let _ = write!(
         out,
         "<div class=\"sheet-head\"><span class=\"ic {}\">{}</span><div class=\"txt\"><div class=\"ttl\">{}</div><div class=\"sub\">{}</div></div>{}</div>",
@@ -942,7 +999,11 @@ pub fn sheet(document: &Document, referent: Ref, clipboard: Option<&str>) -> Str
         icon(glyph),
         esc(instance.name()),
         esc(instance.class()),
-        icon_btn("close-sheet", s::CLOSE, tr!("Закрыть", "Close"), "")
+        if panel {
+            String::new()
+        } else {
+            icon_btn("close-sheet", s::CLOSE, tr!("Закрыть", "Close"), "")
+        }
     );
     out.push_str("<div class=\"body\"><div class=\"path\">");
     let path = path_names(dom, referent);
@@ -956,7 +1017,7 @@ pub fn sheet(document: &Document, referent: Ref, clipboard: Option<&str>) -> Str
     let is_script = script_kind(dom, referent).is_some();
     let children = instance.children().len();
     out.push_str("<div class=\"actions\">");
-    if is_script {
+    if is_script && !panel {
         let _ = write!(out, "{}", trf!("<button class=\"btn filled has-icon st\" data-act=\"open-script\" data-ref=\"{}\">{}Открыть скрипт</button>", "<button class=\"btn filled has-icon st\" data-act=\"open-script\" data-ref=\"{}\">{}Open script</button>",
             referent.value(),
             icon(s::CODE)
@@ -1000,7 +1061,7 @@ pub fn sheet(document: &Document, referent: Ref, clipboard: Option<&str>) -> Str
     }
     out.push_str(&crate::edit_ui::attributes_group(dom, referent));
     out.push_str(&crate::edit_ui::tags_group(dom, referent));
-    out.push_str("</div></div>");
+    out.push_str("</div>");
     out
 }
 
@@ -1075,6 +1136,34 @@ pub(crate) fn property_row(referent: u32, property: &props::Property, act: &str)
     out
 }
 
+/// The editor's find and replace bar (hidden until opened).
+pub(crate) fn find_bar() -> String {
+    let mut out = String::new();
+    let _ = write!(out, "{}", trf!("<div class=\"find\" id=\"find\" hidden><div class=\"fr\"><input id=\"fq\" placeholder=\"Найти\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" enterkeyhint=\"next\"><span class=\"cnt\" id=\"fcnt\"></span>{}{}{}{}</div>", "<div class=\"find\" id=\"find\" hidden><div class=\"fr\"><input id=\"fq\" placeholder=\"Find\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" enterkeyhint=\"next\"><span class=\"cnt\" id=\"fcnt\"></span>{}{}{}{}</div>",
+        icon_btn("find-case", s::MATCH_CASE, tr!("Учитывать регистр", "Match case"), "\" id=\"b-case"),
+        icon_btn("find-prev", s::ARROW_UP, tr!("Предыдущее", "Previous"), ""),
+        icon_btn("find-next", s::ARROW_DOWN, tr!("Следующее", "Next"), ""),
+        icon_btn("find-close", s::CLOSE, tr!("Закрыть", "Close"), "")
+    ));
+    out.push_str(tr!("<div class=\"fr\"><input id=\"fr\" placeholder=\"Заменить на\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn text st\" data-act=\"replace-one\">Заменить</button><button class=\"btn text st\" data-act=\"replace-all\">Все</button></div></div>", "<div class=\"fr\"><input id=\"fr\" placeholder=\"Replace with\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn text st\" data-act=\"replace-one\">Replace</button><button class=\"btn text st\" data-act=\"replace-all\">All</button></div></div>"));
+    out
+}
+
+/// The scrolling code: line numbers, the highlighted lines and the
+/// textarea over them. `popup`: the suggestions show as a list at the
+/// caret (desktop) rather than as a strip under the code.
+pub(crate) fn code_box(popup: bool) -> String {
+    let popup = if popup {
+        tr!("<div class=\"suggest pop\" id=\"suggest\" role=\"listbox\" aria-label=\"Подсказки\" hidden></div>", "<div class=\"suggest pop\" id=\"suggest\" role=\"listbox\" aria-label=\"Suggestions\" hidden></div>")
+    } else {
+        ""
+    };
+    format!(
+        "<div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"{}\"></textarea>{popup}</div></div></div>",
+        tr!("Код скрипта", "Script code")
+    )
+}
+
 /// The script editor's frame; the lines are drawn by [`code_lines`].
 pub fn editor_screen(document: &Document, referent: Ref) -> String {
     let dom = document.dom();
@@ -1134,14 +1223,9 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
         "",
     ));
     out.push_str("</header>");
-    let _ = write!(out, "{}", trf!("<div class=\"find\" id=\"find\" hidden><div class=\"fr\"><input id=\"fq\" placeholder=\"Найти\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" enterkeyhint=\"next\"><span class=\"cnt\" id=\"fcnt\"></span>{}{}{}{}</div>", "<div class=\"find\" id=\"find\" hidden><div class=\"fr\"><input id=\"fq\" placeholder=\"Find\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" enterkeyhint=\"next\"><span class=\"cnt\" id=\"fcnt\"></span>{}{}{}{}</div>",
-        icon_btn("find-case", s::MATCH_CASE, tr!("Учитывать регистр", "Match case"), "\" id=\"b-case"),
-        icon_btn("find-prev", s::ARROW_UP, tr!("Предыдущее", "Previous"), ""),
-        icon_btn("find-next", s::ARROW_DOWN, tr!("Следующее", "Next"), ""),
-        icon_btn("find-close", s::CLOSE, tr!("Закрыть", "Close"), "")
-    ));
-    out.push_str(tr!("<div class=\"fr\"><input id=\"fr\" placeholder=\"Заменить на\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn text st\" data-act=\"replace-one\">Заменить</button><button class=\"btn text st\" data-act=\"replace-all\">Все</button></div></div>", "<div class=\"fr\"><input id=\"fr\" placeholder=\"Replace with\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"><button class=\"btn text st\" data-act=\"replace-one\">Replace</button><button class=\"btn text st\" data-act=\"replace-all\">All</button></div></div>"));
-    out.push_str(tr!("<div class=\"editor\"><div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"Код скрипта\"></textarea></div></div></div>", "<div class=\"editor\"><div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"Script code\"></textarea></div></div></div>"));
+    out.push_str(&find_bar());
+    out.push_str("<div class=\"editor\">");
+    out.push_str(&code_box(false));
     out.push_str(tr!("<div class=\"suggest\" id=\"suggest\" role=\"listbox\" aria-label=\"Подсказки\" hidden></div>", "<div class=\"suggest\" id=\"suggest\" role=\"listbox\" aria-label=\"Suggestions\" hidden></div>"));
     out.push_str("<div class=\"keys\" id=\"keys\">");
     let keys: [(&str, String, &str); 3] = [

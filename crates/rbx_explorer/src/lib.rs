@@ -12,6 +12,7 @@
 pub mod i18n;
 pub mod cloud;
 pub mod complete;
+pub mod desk_ui;
 pub mod document;
 pub mod edit;
 pub mod edit_ui;

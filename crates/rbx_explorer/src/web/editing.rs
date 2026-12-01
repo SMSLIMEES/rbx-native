@@ -38,6 +38,21 @@ impl App {
             self.explorer.reveal(document.dom(), referent);
         }
         let sheet = self.sheet_ref;
+        if self.desktop && self.screen == Screen::Doc {
+            self.desk_changed(focus);
+            match sheet {
+                Some(referent)
+                    if self
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| d.dom().get(referent).is_some()) =>
+                {
+                    self.show_sheet(referent, false);
+                }
+                _ => self.close_overlay(),
+            }
+            return;
+        }
         if self.screen == Screen::Doc {
             self.remember_scroll();
             let overlay = self.overlay;
@@ -47,8 +62,8 @@ impl App {
                 if self.tab == Tab::Tree {
                     let visible = dom::html_by_id("tree").is_some_and(|tree| {
                         let top = f64::from(tree.scroll_top());
-                        let y = index as f64 * ui::ROW_HEIGHT;
-                        y >= top && y <= top + f64::from(tree.client_height()) - ui::ROW_HEIGHT
+                        let y = index as f64 * ui::row_height();
+                        y >= top && y <= top + f64::from(tree.client_height()) - ui::row_height()
                     });
                     if !visible {
                         self.scroll_tree_to(index);
@@ -72,6 +87,17 @@ impl App {
 
     /// The sheet of `referent`; `animate` slides it in.
     pub(super) fn show_sheet(&mut self, referent: Ref, animate: bool) {
+        if self.desktop && self.screen == Screen::Doc {
+            // The Properties panel is the sheet here: select the object.
+            self.close_overlay();
+            self.sheet_ref = Some(referent);
+            if self.selected == Some(referent) {
+                self.draw_props();
+            } else {
+                self.desk_select(referent);
+            }
+            return;
+        }
         let Some(document) = self.document.as_ref() else {
             return;
         };
@@ -102,6 +128,8 @@ impl App {
     /// A dialog over the sheet (when one is open), which comes back after.
     fn edit_dialog(&mut self, html: &str) {
         let under = match (self.sheet_ref, self.document.as_ref()) {
+            // On a computer the panel stays beside the dialog.
+            _ if self.desktop && self.screen == Screen::Doc => String::new(),
             (Some(referent), Some(document)) if document.dom().get(referent).is_some() => {
                 let label = self
                     .clipboard

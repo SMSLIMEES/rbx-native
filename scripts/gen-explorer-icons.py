@@ -113,6 +113,8 @@ ICONS = [
     ("CHECK_CIRCLE", "check_circle"),
     # Moving objects, settings, the desktop build.
     ("DRIVE_FILE_MOVE", "drive_file_move"),
+    ("SENTIMENT_DISSATISFIED", "sentiment_dissatisfied"),
+    ("CLOSE_SMALL", "close_small"),
     ("SETTINGS", "settings"),
     ("LANGUAGE", "language"),
     ("FORMAT_PAINT", "format_paint"),
