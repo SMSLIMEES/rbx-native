@@ -5,6 +5,62 @@
 //! inside a long string `[[ ]]` or a long comment `--[[ ]]`, in [`State`].
 //! [`line_states`] runs it over a whole script once per edit (cheap: no HTML
 //! is produced), and [`render_line`] turns just the visible lines into spans.
+//!
+//! Two dialects: Luau (Roblox) and Lua 5.5 (lua.org) for `.lua` files, see
+//! [`Dialect`]. The one in use is per thread ([`set_dialect`]): the page
+//! shows one script at a time, and it decides how that one reads.
+
+use std::cell::Cell;
+
+/// Which language a script is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Dialect {
+    /// Roblox's Luau: types, `continue`, `+=`, backtick strings.
+    #[default]
+    Luau,
+    /// Lua 5.5: `goto`, `global` declarations, `<const>` / `<close>`,
+    /// integer division and bitwise operators; no Roblox API.
+    Lua55,
+}
+
+impl Dialect {
+    pub fn label(self) -> &'static str {
+        match self {
+            Dialect::Luau => "Luau",
+            Dialect::Lua55 => "Lua 5.5",
+        }
+    }
+
+    /// Its storage key.
+    pub fn key(self) -> &'static str {
+        match self {
+            Dialect::Luau => "luau",
+            Dialect::Lua55 => "lua55",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Dialect> {
+        match key {
+            "luau" => Some(Dialect::Luau),
+            "lua55" => Some(Dialect::Lua55),
+            _ => None,
+        }
+    }
+}
+
+thread_local! {
+    static DIALECT: Cell<Dialect> = const { Cell::new(Dialect::Luau) };
+}
+
+/// The dialect the lexer (and autocomplete) read scripts as.
+pub fn dialect() -> Dialect {
+    DIALECT.with(Cell::get)
+}
+
+/// Sets [`dialect`]; returns the one before.
+pub fn set_dialect(dialect: Dialect) -> Dialect {
+    DIALECT.with(|cell| cell.replace(dialect))
+}
 
 /// What the lexer is inside of at the start of a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -55,6 +111,50 @@ impl Class {
 const KEYWORDS: &[&str] = &[
     "and", "break", "continue", "do", "else", "elseif", "end", "export", "for", "function", "if",
     "in", "local", "not", "or", "repeat", "return", "then", "until", "while",
+];
+
+const LUA_KEYWORDS: &[&str] = &[
+    "and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if", "in", "local",
+    "not", "or", "repeat", "return", "then", "until", "while",
+];
+
+/// Lua 5.5's standard library (lua.org manual, section 6).
+const LUA_BUILTINS: &[&str] = &[
+    "_G",
+    "_VERSION",
+    "assert",
+    "collectgarbage",
+    "coroutine",
+    "debug",
+    "dofile",
+    "error",
+    "getmetatable",
+    "io",
+    "ipairs",
+    "load",
+    "loadfile",
+    "math",
+    "next",
+    "os",
+    "package",
+    "pairs",
+    "pcall",
+    "print",
+    "rawequal",
+    "rawget",
+    "rawlen",
+    "rawset",
+    "require",
+    "select",
+    "setmetatable",
+    "string",
+    "table",
+    "tonumber",
+    "tostring",
+    "type",
+    "utf8",
+    "warn",
+    "xpcall",
 ];
 
 const BUILTINS: &[&str] = &[
@@ -199,6 +299,12 @@ fn next_significant(bytes: &[u8], from: usize) -> Option<u8> {
 pub fn lex_line(line: &str, state: State, emit: &mut dyn FnMut(Class, &str)) -> State {
     let bytes = line.as_bytes();
     let mut i = 0;
+    let lua = dialect() == Dialect::Lua55;
+    let (keywords, builtins) = if lua {
+        (LUA_KEYWORDS, LUA_BUILTINS)
+    } else {
+        (KEYWORDS, BUILTINS)
+    };
 
     match state {
         State::Code => {}
@@ -304,7 +410,7 @@ pub fn lex_line(line: &str, state: State, emit: &mut dyn FnMut(Class, &str)) -> 
         }
 
         // Interpolated strings: the `{expressions}` inside are code.
-        if byte == b'`' {
+        if byte == b'`' && !lua {
             i = lex_interpolated(line, i, emit);
             prev = Some(b'`');
             spaced = false;
@@ -332,7 +438,24 @@ pub fn lex_line(line: &str, state: State, emit: &mut dyn FnMut(Class, &str)) -> 
             let word = &line[start..i];
             let after = next_significant(bytes, i);
             let member = matches!(prev, Some(b'.')) || (prev == Some(b':') && !spaced);
-            let class = if KEYWORDS.contains(&word) && !member {
+            // Lua 5.5: `global` declares (`global x`, `global function f`,
+            // `global <const> *`) but is a name anywhere else, and the
+            // attributes of `local x <const>` read as keywords.
+            let lua_keyword = lua
+                && !member
+                && ((word == "global"
+                    && after.is_some_and(|b| is_ident_start(b) || b == b'<' || b == b'*'))
+                    || (prev == Some(b'<')
+                        && matches!(word, "const" | "close")
+                        && after == Some(b'>')));
+            // Luau 0.745+: `const x = 1` (and `while const`, `if const`)
+            // declares a constant; `const` is a name anywhere else.
+            let luau_keyword = !lua
+                && !member
+                && word == "const"
+                && after.is_some_and(is_ident_start)
+                && !matches!(prev, Some(b'=') | Some(b',') | Some(b'('));
+            let class = if (keywords.contains(&word) && !member) || lua_keyword || luau_keyword {
                 Class::Keyword
             } else if matches!(word, "true" | "false" | "nil") && !member {
                 Class::Constant
@@ -340,13 +463,13 @@ pub fn lex_line(line: &str, state: State, emit: &mut dyn FnMut(Class, &str)) -> 
                 Class::SelfRef
             } else if naming_function {
                 Class::Function
-            } else if prev == Some(b':') && spaced {
+            } else if prev == Some(b':') && spaced && !lua {
                 Class::Type
             } else if matches!(after, Some(b'(') | Some(b'"') | Some(b'\'') | Some(b'{'))
-                && (member || !BUILTINS.contains(&word))
+                && (member || !builtins.contains(&word))
             {
                 Class::Function
-            } else if !member && BUILTINS.contains(&word) {
+            } else if !member && builtins.contains(&word) {
                 Class::Builtin
             } else {
                 Class::Text
@@ -618,6 +741,32 @@ mod tests {
             let joined: String = parts.iter().map(|(_, text)| text.as_str()).collect();
             assert_eq!(joined, line);
         }
+    }
+
+    #[test]
+    fn lua_55_reads_differently() {
+        let before = set_dialect(Dialect::Lua55);
+        assert_eq!(class_of("goto done", "goto"), Class::Keyword);
+        assert_eq!(class_of("global x, y", "global"), Class::Keyword);
+        assert_eq!(
+            class_of("global function f() end", "global"),
+            Class::Keyword
+        );
+        // A name elsewhere (`global` is only reserved in declarations).
+        assert_ne!(class_of("local global = 1", "global"), Class::Keyword);
+        assert_ne!(class_of("print(global)", "global"), Class::Keyword);
+        // Luau's words are names in Lua; Roblox's globals are not built in.
+        assert_ne!(class_of("continue = 1", "continue"), Class::Keyword);
+        assert_ne!(class_of("print(workspace)", "workspace"), Class::Builtin);
+        assert_eq!(class_of("print(utf8.char(72))", "utf8"), Class::Builtin);
+        set_dialect(Dialect::Luau);
+        assert_eq!(class_of("continue", "continue"), Class::Keyword);
+        assert_eq!(class_of("const limit = 10", "const"), Class::Keyword);
+        assert_eq!(class_of("while local v = f() do", "local"), Class::Keyword);
+        assert_ne!(class_of("local const = 1", "const"), Class::Keyword);
+        assert_ne!(class_of("print(const)", "const"), Class::Keyword);
+        assert_eq!(class_of("print(workspace)", "workspace"), Class::Builtin);
+        set_dialect(before);
     }
 
     #[test]

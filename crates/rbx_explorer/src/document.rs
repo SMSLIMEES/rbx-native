@@ -270,6 +270,17 @@ impl Document {
         self.format
     }
 
+    /// The language the scripts are in until told otherwise: Lua 5.5 for a
+    /// `.lua` file, Roblox's Luau for everything else (`.luau`, the
+    /// scripts in a place or model).
+    pub fn default_dialect(&self) -> crate::highlight::Dialect {
+        if self.format == Format::Script && self.name.to_ascii_lowercase().ends_with(".lua") {
+            crate::highlight::Dialect::Lua55
+        } else {
+            crate::highlight::Dialect::Luau
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }

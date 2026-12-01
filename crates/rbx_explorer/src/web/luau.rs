@@ -13,6 +13,8 @@ use web_sys::{Element, MouseEvent};
 use super::{dom, with_app, App, Screen};
 use crate::complete::api::Api;
 use crate::desk_ui::{self, Bottom};
+use crate::document::Document;
+use crate::highlight::Dialect;
 use crate::typecheck::{self, Diag, Known, PlaceTypes};
 
 #[wasm_bindgen]
@@ -26,7 +28,30 @@ extern "C" {
     #[wasm_bindgen(js_namespace = rbxHost, js_name = luauStop)]
     fn luau_stop();
     #[wasm_bindgen(js_namespace = rbxHost, js_name = luauFormat)]
-    fn luau_format(seq: u32, source: &str);
+    fn luau_format(seq: u32, source: &str, dialect: &str);
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = luaCheck)]
+    fn lua_check(seq: u32, source: &str);
+}
+
+/// Where the language a `.lua` file is read as is remembered (`luau`,
+/// `lua55`), once it was switched.
+const LUA_FILE_DIALECT: &str = "lua-file-dialect";
+
+/// How long after a key to check a plain Lua script: Lua's parser takes
+/// milliseconds, so only long enough not to flag every half-typed word.
+const LUA_CHECK_DELAY: i32 = 300;
+const LUA_CHECK_DELAY_PHONE: i32 = 600;
+
+/// The language a newly opened document's scripts are read as: a `.lua`
+/// file's as last chosen for `.lua` files (Lua 5.5 at first), the rest
+/// Luau.
+pub(super) fn starting_dialect(document: &Document) -> Dialect {
+    match document.default_dialect() {
+        Dialect::Lua55 => dom::storage_get(LUA_FILE_DIALECT)
+            .and_then(|key| Dialect::from_key(&key))
+            .unwrap_or(Dialect::Lua55),
+        Dialect::Luau => Dialect::Luau,
+    }
 }
 
 /// Where the checker is.
@@ -94,6 +119,8 @@ pub(super) struct Luau {
     /// The mode of each checked script (`strict`…).
     modes: HashMap<Ref, &'static str>,
     format: Option<(u32, Ref, String)>,
+    /// Lua's version, once its parser answered (for the log, once).
+    lua_version: Option<String>,
     /// The Output panel's lines.
     pub log: Vec<String>,
     /// The diagnostic the note shows (a point in `#text-area`).
@@ -123,6 +150,7 @@ impl Luau {
             diags: HashMap::new(),
             modes: HashMap::new(),
             format: None,
+            lua_version: None,
             log: Vec::new(),
             tip: None,
         }
@@ -161,6 +189,13 @@ pub fn rbx_luau_result(seq: u32, diagnostics: String) {
     with_app(|app| app.luau_result(seq, &diagnostics));
 }
 
+/// Lua 5.5's answer to check `seq`: `ok` (with its version), `error` (with
+/// the message), `failed` (it could not be loaded).
+#[wasm_bindgen]
+pub fn rbx_lua_result(seq: u32, status: String, info: String) {
+    with_app(|app| app.lua_result(seq, &status, &info));
+}
+
 /// StyLua's answer to format request `seq`: the new text, or the error.
 #[wasm_bindgen]
 pub fn rbx_formatted(seq: u32, ok: bool, text: String) {
@@ -193,6 +228,42 @@ impl App {
         self.luau.check_ms = 0.0;
     }
 
+    /// Reads the document's scripts as `dialect` from now on: colours the
+    /// shown one again, forgets what the other language's checker found,
+    /// and checks again. `chosen`: the user switched (remembered for `.lua`
+    /// files).
+    pub(super) fn set_dialect(&mut self, dialect: Dialect, chosen: bool) {
+        let before = crate::highlight::set_dialect(dialect);
+        let changed = before != dialect || self.dialect != dialect;
+        self.dialect = dialect;
+        if chosen
+            && self
+                .document
+                .as_ref()
+                .is_some_and(|document| document.default_dialect() == Dialect::Lua55)
+        {
+            dom::storage_set(LUA_FILE_DIALECT, dialect.key());
+        }
+        if !changed {
+            return;
+        }
+        self.luau.pending.clear();
+        self.luau.diags.clear();
+        self.luau.modes.clear();
+        self.luau.last_request = None;
+        self.luau.sent = None;
+        self.luau.check_ms = 0.0;
+        self.luau.tip = None;
+        self.hide_completion();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.set_diags(Vec::new());
+            editor.relex();
+            self.luau_attach();
+        } else {
+            self.draw_luau_status();
+        }
+    }
+
     /// A script's editor is on screen: show what is known about it, load
     /// the checker if it is not, and check soon.
     pub(super) fn luau_attach(&mut self) {
@@ -207,6 +278,12 @@ impl App {
         self.luau.tip = None;
         self.draw_luau_status();
         if !self.luau.on {
+            return;
+        }
+        if self.dialect == Dialect::Lua55 {
+            // Lua's parser loads on the page with the first check; Luau's
+            // checker (tens of megabytes) is not needed.
+            self.schedule_check(60);
             return;
         }
         if self.luau.status == Status::Idle {
@@ -274,6 +351,13 @@ impl App {
     /// How long after a key to check: the base delay, or longer when checks
     /// are slow (a phone then rests between them).
     fn check_delay(&self) -> i32 {
+        if self.dialect == Dialect::Lua55 {
+            return if self.desktop {
+                LUA_CHECK_DELAY
+            } else {
+                LUA_CHECK_DELAY_PHONE
+            };
+        }
         let (base, factor, max) = if self.desktop {
             (CHECK_DELAY, 1.0, CHECK_DELAY_MAX)
         } else {
@@ -284,6 +368,10 @@ impl App {
 
     /// Sends the shown script (and the modules it requires) to the checker.
     fn run_check(&mut self) {
+        if self.dialect == Dialect::Lua55 {
+            self.run_lua_check();
+            return;
+        }
         if self.luau.status != Status::Ready {
             return;
         }
@@ -400,6 +488,82 @@ impl App {
         }
     }
 
+    /// Asks Lua 5.5's parser whether the shown script compiles.
+    fn run_lua_check(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            ("lua55", editor.referent, &editor.text).hash(&mut hasher);
+            hasher.finish()
+        };
+        if self.luau.last_request == Some(hash) {
+            return;
+        }
+        self.luau.seq += 1;
+        let seq = self.luau.seq;
+        self.luau.last_request = Some(hash);
+        self.luau
+            .pending
+            .insert(seq, (editor.referent, editor.text.clone()));
+        lua_check(seq, &editor.text);
+    }
+
+    fn lua_result(&mut self, seq: u32, status: &str, info: &str) {
+        let Some((referent, text)) = self.luau.pending.remove(&seq) else {
+            return;
+        };
+        self.luau.pending.retain(|other, _| *other > seq);
+        if self.dialect != Dialect::Lua55 {
+            return;
+        }
+        let diags = match status {
+            "ok" => {
+                if self.luau.lua_version.is_none() {
+                    self.luau.lua_version = Some(info.to_string());
+                    self.log(&trf!(
+                        "Проверка синтаксиса {} готова.",
+                        "{} syntax checking ready.",
+                        info
+                    ));
+                }
+                Vec::new()
+            }
+            "error" => typecheck::lua_diag(info, &text).into_iter().collect(),
+            _ => {
+                self.luau.last_request = None;
+                self.log(&trf!(
+                    "Проверка синтаксиса Lua недоступна: {}",
+                    "Lua syntax checking is unavailable: {}",
+                    info
+                ));
+                return;
+            }
+        };
+        let fresh = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.referent == referent && editor.text == text);
+        let shown = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.referent == referent);
+        if shown && !fresh {
+            self.luau.last_request = None;
+            return;
+        }
+        self.luau.diags.insert(referent, diags.clone());
+        if fresh {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.set_diags(diags);
+            }
+            self.refresh_tip();
+        }
+        self.draw_luau_status();
+    }
+
     /// Starts the worker afresh, to free the definitions an old one holds
     /// (see [`GENERATIONS_PER_WORKER`]); it checks again once it is ready.
     fn restart_checker(&mut self) {
@@ -424,13 +588,19 @@ impl App {
         match kind {
             "loading" => self.luau.status = Status::Loading,
             "ready" => {
-                let (known, ms) = info.rsplit_once('\n').unwrap_or((info, "0"));
+                // What the definitions declare, Luau's version, how long
+                // they took, a line each.
+                let mut lines = info.splitn(3, '\n');
+                let known = lines.next().unwrap_or_default();
+                let version = lines.next().unwrap_or_default();
+                let ms = lines.next().unwrap_or("0");
                 self.luau.known = Some(Known::from_json(known));
                 self.luau.status = Status::Ready;
                 let seconds = ms.parse::<f64>().unwrap_or(0.0) / 1000.0;
                 self.log(&trf!(
-                    "Проверка типов Luau готова (API Roblox загружен за {:.1} с).",
-                    "Luau type checker ready (Roblox API read in {:.1} s).",
+                    "Проверка типов Luau {} готова (API Roblox загружен за {:.1} с).",
+                    "Luau {} type checker ready (Roblox API read in {:.1} s).",
+                    version,
                     seconds
                 ));
                 self.run_check();
@@ -532,7 +702,9 @@ impl App {
             },
         );
         let state = match &self.luau.status {
-            _ if !self.luau.on => tr!("Готово", "Ready").to_string(),
+            _ if !self.luau.on || self.dialect == Dialect::Lua55 => {
+                tr!("Готово", "Ready").to_string()
+            }
             Status::Idle | Status::Ready => tr!("Готово", "Ready").to_string(),
             Status::Loading => format!(
                 "<span class=\"spin\"></span>{}",
@@ -552,9 +724,10 @@ impl App {
             });
         dom::set_html_if_changed(
             "sb-mode",
-            &match (mode, self.luau.on) {
-                (Some(mode), true) => format!("Luau · {mode}"),
-                _ => "Luau".to_string(),
+            &match (self.dialect, mode, self.luau.on) {
+                (Dialect::Lua55, _, _) => "Lua 5.5".to_string(),
+                (Dialect::Luau, Some(mode), true) => format!("Luau · {mode}"),
+                (Dialect::Luau, _, _) => "Luau".to_string(),
             },
         );
         if self.bottom == Some(Bottom::Problems) {
@@ -846,7 +1019,7 @@ impl App {
         self.luau.seq += 1;
         let seq = self.luau.seq;
         self.luau.format = Some((seq, editor.referent, editor.text.clone()));
-        luau_format(seq, &editor.text);
+        luau_format(seq, &editor.text, self.dialect.key());
     }
 
     fn formatted(&mut self, seq: u32, ok: bool, text: &str) {
@@ -865,6 +1038,21 @@ impl App {
         if !ok {
             let first = text.lines().next().unwrap_or_default().to_string();
             self.log(&trf!("Форматирование: {}", "Formatting: {}", text));
+            // Lua 5.5's parser found nothing wrong: what StyLua (which
+            // knows Lua up to 5.4) can't read is 5.5's own syntax.
+            let valid_lua55 = self.dialect == Dialect::Lua55
+                && self
+                    .luau
+                    .diags
+                    .get(&referent)
+                    .is_some_and(|diags| diags.is_empty());
+            if valid_lua55 {
+                self.snack(tr!(
+                    "StyLua пока не знает синтаксис Lua 5.5 (объявления global) — этот скрипт не отформатировать",
+                    "StyLua doesn't know Lua 5.5 syntax yet (global declarations): this script can't be formatted"
+                ));
+                return;
+            }
             self.snack(&trf!(
                 "Не удалось отформатировать — в коде синтаксическая ошибка. {}",
                 "Couldn't format: the code has a syntax error. {}",

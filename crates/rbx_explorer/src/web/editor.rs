@@ -127,6 +127,14 @@ impl Editor {
         editor
     }
 
+    /// Colours the whole script again (the dialect changed, see
+    /// [`crate::highlight::set_dialect`]) and draws it.
+    pub fn relex(&mut self) {
+        self.states = line_states(&self.text);
+        self.one_line = None;
+        self.draw(true);
+    }
+
     fn reindex(&mut self) {
         self.starts = line_starts(&self.text);
         self.states = line_states(&self.text);

@@ -625,6 +625,9 @@ pub fn doc_titles(document: &Document) -> String {
         ""
     };
     let kind = match (document.kind(), document.format()) {
+        (_, Format::Script) if document.default_dialect() == crate::highlight::Dialect::Lua55 => {
+            tr!("Скрипт Lua", "Lua script")
+        }
         (_, Format::Script) => tr!("Скрипт Luau", "Luau script"),
         (Kind::Place, _) => tr!("Место", "Place"),
         (Kind::Model, _) => tr!("Модель", "Model"),

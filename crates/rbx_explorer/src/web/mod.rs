@@ -181,6 +181,10 @@ struct App {
     completion: Option<(Completion, usize, usize)>,
     /// Whether to suggest at all (the editor menu turns it off).
     complete_on: bool,
+    /// The language the open document's scripts are read as: highlighting,
+    /// autocomplete, and which checker looks at them (see
+    /// [`App::set_dialect`]).
+    dialect: crate::highlight::Dialect,
     /// Objects copied or cut (kept across files).
     clipboard: Option<crate::edit::Clipboard>,
     /// The object whose sheet is open (or under the open dialog).
@@ -281,6 +285,7 @@ pub fn start() {
         key_wait: false,
         completion: None,
         complete_on: dom::storage_get("complete").as_deref() != Some("off"),
+        dialect: crate::highlight::Dialect::Luau,
         clipboard: None,
         sheet_ref: None,
         edit_target: None,
@@ -972,8 +977,10 @@ impl App {
                 self.pending_cloud = None;
                 self.explorer = Explorer::new(document.dom());
                 self.scripts = all_scripts(document.dom());
+                let dialect = luau::starting_dialect(&document);
                 self.document = Some(document);
                 self.luau_new_document();
+                self.set_dialect(dialect, false);
                 self.writable = writable;
                 self.tab = Tab::Tree;
                 self.script_query.clear();
@@ -2147,7 +2154,7 @@ impl App {
             "about" => self.show_dialog(&ui::dialog(
                 Some(s::ACCOUNT_TREE),
                 "RobloxExplorer",
-                tr!("Просмотр мест и моделей Roblox (.rbxl, .rbxm, .rbxlx, .rbxmx) и скриптов (.lua, .luau): иерархия Explorer, свойства объектов и редактор скриптов Luau с подсветкой.<br><br>Написано на Rust поверх парсеров rbx-native. Иконки — Material Symbols (Apache 2.0). Проверка типов — @luau-rs/luau (MIT) с типами Roblox из luau-lsp (MIT). Форматирование — StyLua (MPL-2.0).", "View and edit Roblox places and models (.rbxl, .rbxm, .rbxlx, .rbxmx) and scripts (.lua, .luau): the Explorer hierarchy, object properties and a Luau script editor with highlighting.<br><br>Written in Rust on top of the rbx-native parsers. Icons: Material Symbols (Apache 2.0). Type checking: @luau-rs/luau (MIT) with Roblox types from luau-lsp (MIT). Formatting: StyLua (MPL-2.0)."),
+                tr!("Просмотр мест и моделей Roblox (.rbxl, .rbxm, .rbxlx, .rbxmx) и скриптов (.lua, .luau): иерархия Explorer, свойства объектов и редактор скриптов Luau и Lua 5.5 с подсветкой.<br><br>Написано на Rust поверх парсеров rbx-native. Иконки — Material Symbols (Apache 2.0). Проверка типов — Luau 0.746 (MIT, официальный исходный код) с типами Roblox из luau-lsp (MIT). Проверка синтаксиса Lua — Lua 5.5.1 (MIT, lua.org). Форматирование — StyLua (MPL-2.0).", "View and edit Roblox places and models (.rbxl, .rbxm, .rbxlx, .rbxmx) and scripts (.lua, .luau): the Explorer hierarchy, object properties and a Luau and Lua 5.5 script editor with highlighting.<br><br>Written in Rust on top of the rbx-native parsers. Icons: Material Symbols (Apache 2.0). Type checking: Luau 0.746 (MIT, the official source) with Roblox types from luau-lsp (MIT). Lua syntax checking: Lua 5.5.1 (MIT, lua.org). Formatting: StyLua (MPL-2.0)."),
                 &[("dismiss", tr!("Закрыть", "Close"), "text")],
             )),
             "dismiss" => self.dismiss(),
@@ -2436,6 +2443,15 @@ impl App {
                     .unwrap_or(0);
                 self.accept_completion(index);
             }
+            "dialect-toggle" => {
+                self.close_overlay();
+                let next = match self.dialect {
+                    crate::highlight::Dialect::Luau => crate::highlight::Dialect::Lua55,
+                    crate::highlight::Dialect::Lua55 => crate::highlight::Dialect::Luau,
+                };
+                self.set_dialect(next, true);
+                self.snack(&trf!("Язык: {}", "Language: {}", next.label()));
+            }
             "complete-toggle" => {
                 self.close_overlay();
                 self.complete_on = !self.complete_on;
@@ -2458,6 +2474,7 @@ impl App {
                     Some(("copy-all", s::CONTENT_COPY, tr!("Копировать весь скрипт", "Copy the whole script"), "")),
                     Some(("format", s::FORMAT_ALIGN, tr!("Форматировать", "Format"), "Shift+Alt+F")),
                     Some(("problems", s::ERROR, tr!("Проблемы", "Problems"), "")),
+                    Some(("dialect-toggle", s::CODE, tr!("Язык скрипта", "Script language"), self.dialect.label())),
                     None,
                     Some(("font-up", s::TEXT_INCREASE, tr!("Крупнее", "Larger"), &size_label)),
                     Some(("font-down", s::TEXT_DECREASE, tr!("Мельче", "Smaller"), "")),
@@ -2557,7 +2574,7 @@ impl App {
             body + &option(
                 "fmt-script",
                 self.save_as_format == Format::Script,
-                tr!("Скрипт Luau", "Luau script"),
+                tr!("Скрипт Lua / Luau", "Lua / Luau script"),
                 document.suggested_name(Format::Script),
             )
         } else {

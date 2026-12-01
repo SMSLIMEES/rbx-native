@@ -19,6 +19,8 @@ on:
       - "packaging/icons/**"
       - "scripts/build-explorer.sh"
       - "scripts/fetch-luau-tools.mjs"
+      - "packaging/luau-wasm/**"
+      - ".github/workflows/luau-wasm.yml"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/windows-explorer.yml"
@@ -35,6 +37,8 @@ on:
       - "packaging/icons/**"
       - "scripts/build-explorer.sh"
       - "scripts/fetch-luau-tools.mjs"
+      - "packaging/luau-wasm/**"
+      - ".github/workflows/luau-wasm.yml"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/windows-explorer.yml"
@@ -48,7 +52,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Luau's type checker and Lua's parser, for WebAssembly (cached).
+  luau-wasm:
+    uses: ./.github/workflows/luau-wasm.yml
+    permissions:
+      contents: read
+
   exe:
+    needs: luau-wasm
     name: build Windows exe
     runs-on: windows-latest
     timeout-minutes: 60
@@ -78,6 +89,12 @@ jobs:
           version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p}' Cargo.lock)
           echo "wasm-bindgen $version"
           cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - name: Take the checkers
+        uses: actions/download-artifact@v4
+        with:
+          name: luau-wasm
+          path: target/luau-wasm/out
 
       - name: Build the explorer page
         run: ./scripts/build-explorer.sh

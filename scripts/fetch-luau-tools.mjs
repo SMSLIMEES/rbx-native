@@ -1,9 +1,12 @@
 #!/usr/bin/env node
-// Fetches the script tools RobloxExplorer runs next to its own wasm, into
-// the directory given (crates/rbx_explorer/web/pkg/luau by default):
+// Puts the script tools RobloxExplorer runs next to its own wasm into the
+// directory given (crates/rbx_explorer/web/pkg/luau by default):
 //
-//   * Luau's type checker, `@luau-rs/luau` (MIT; a Rust port of Luau's
-//     Analysis built for WebAssembly), for type errors as you type;
+//   * Luau's type checker (luau-lang/luau 0.746, MIT) and Lua 5.5.1's
+//     parser (lua.org, MIT), built for WebAssembly from the official
+//     sources by packaging/luau-wasm/build.sh: taken from its output
+//     ($LUAU_WASM_DIR, default target/luau-wasm/out), built there first if
+//     it is missing and $WASI_SDK_PATH points at a wasi-sdk;
 //   * Roblox's API as Luau type definitions, from luau-lsp (MIT), so the
 //     checker knows Instance, CFrame, Enum and every service;
 //   * StyLua (MPL-2.0, unmodified), to format a script.
@@ -14,8 +17,9 @@
 //
 //   node scripts/fetch-luau-tools.mjs [out-dir]
 
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
@@ -23,13 +27,10 @@ import { gunzipSync } from "node:zlib";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const out = resolve(process.argv[2] ?? join(root, "crates/rbx_explorer/web/pkg/luau"));
 const cache = resolve(process.env.RBX_TOOLS_CACHE ?? join(root, "target/luau-tools"));
+const checkers = resolve(process.env.LUAU_WASM_DIR ?? join(root, "target/luau-wasm/out"));
+const CHECKER_FILES = ["luau-check.wasm", "lua-check.wasm", "LICENSE-luau.txt", "LICENSE-lua.txt"];
 
 const PACKAGES = {
-  analysis: {
-    url: "https://registry.npmjs.org/@luau-rs/luau/-/luau-0.739.0.tgz",
-    integrity:
-      "sha512-PWYn0W9IrN3w6i98jqXbw9sVMz11fjJ3GG9tWy2cTIk5wcc3C2TjyITXpYvindVmU/fHUvNqylAS8WJ38bUJjQ==",
-  },
   stylua: {
     url: "https://registry.npmjs.org/@johnnymorganz/stylua/-/stylua-2.6.0.tgz",
     integrity:
@@ -101,68 +102,6 @@ function untar(tgz) {
   return files;
 }
 
-function leb(bytes, at) {
-  let value = 0;
-  let shift = 0;
-  for (;;) {
-    const byte = bytes[at++];
-    value += (byte & 0x7f) * 2 ** shift;
-    shift += 7;
-    if (byte < 0x80) return [value, at];
-  }
-}
-
-/**
- * Raises one of Luau's fast ints in the analysis module. luau-lsp needs
- * `LuauTarjanChildLimit` at 15000 to load Roblox's definitions ("code is
- * too complex" otherwise) and sets it at startup; this build has no way to
- * set flags, so the default stored in its data section is changed instead:
- * the flag is a static `{ name: &str, value: i32, default: i32 }`.
- */
-function patchFastInt(wasm, name, from, to) {
-  let at = 8;
-  let data = null;
-  while (at < wasm.length) {
-    const id = wasm[at];
-    const [size, body] = leb(wasm, at + 1);
-    if (id === 11) data = body;
-    at = body + size;
-  }
-  if (data === null) throw new Error("no data section");
-  const [count, first] = leb(wasm, data);
-  const segments = [];
-  at = first;
-  for (let i = 0; i < count; i++) {
-    const [flags, next] = leb(wasm, at);
-    if (flags !== 0 || wasm[next] !== 0x41) throw new Error("unexpected data segment");
-    const [offset, end] = leb(wasm, next + 1);
-    const [size, body] = leb(wasm, end + 1);
-    segments.push({ offset, body, size });
-    at = body + size;
-  }
-  const memoryOf = (file) => {
-    const segment = segments.find((s) => file >= s.body && file < s.body + s.size);
-    return segment ? segment.offset + file - segment.body : null;
-  };
-  const needle = Buffer.from(name);
-  let hits = 0;
-  for (let found = wasm.indexOf(needle); found !== -1; found = wasm.indexOf(needle, found + 1)) {
-    const address = memoryOf(found);
-    if (address === null) continue;
-    const key = Buffer.alloc(8);
-    key.writeUInt32LE(address, 0);
-    key.writeUInt32LE(needle.length, 4);
-    for (let ref = wasm.indexOf(key); ref !== -1; ref = wasm.indexOf(key, ref + 1)) {
-      if (wasm.readInt32LE(ref + 8) === from && wasm.readInt32LE(ref + 12) === from) {
-        wasm.writeInt32LE(to, ref + 8);
-        wasm.writeInt32LE(to, ref + 12);
-        hits++;
-      }
-    }
-  }
-  if (hits !== 1) throw new Error(`${name}: expected one flag record, found ${hits}`);
-}
-
 /**
  * Roblox's definitions plus what the editor's rewrites call (see
  * crates/rbx_explorer/src/typecheck.rs): `_I.Part(0)` for
@@ -180,9 +119,17 @@ function roblox(defs) {
   return `${text}\n-- RobloxExplorer: the target of Instance.new rewrites.\ndeclare _I: {\n${entries.join("\n")}\n}\n`;
 }
 
-const analysis = untar(
-  await download([PACKAGES.analysis.url], integrityOk(PACKAGES.analysis.integrity), "luau-0.739.0.tgz"),
-);
+// The checkers: built by packaging/luau-wasm/build.sh (CI's luau-wasm
+// workflow hands its output over), or here if a wasi-sdk is at hand.
+if (!CHECKER_FILES.every((file) => existsSync(join(checkers, file)))) {
+  if (!process.env.WASI_SDK_PATH && !process.env.CXX) {
+    throw new Error(
+      `${checkers} lacks the checkers (${CHECKER_FILES.join(", ")}): build them with ` +
+        "packaging/luau-wasm/build.sh (needs wasi-sdk 33+, WASI_SDK_PATH=...), or set LUAU_WASM_DIR",
+    );
+  }
+  execFileSync("bash", [join(root, "packaging/luau-wasm/build.sh"), checkers], { stdio: "inherit" });
+}
 const stylua = untar(
   await download([PACKAGES.stylua.url], integrityOk(PACKAGES.stylua.integrity), "stylua-2.6.0.tgz"),
 );
@@ -193,32 +140,26 @@ const defs = await download(
 );
 
 mkdirSync(out, { recursive: true });
-const glue = [...analysis.keys()].find((path) => /^dist\/luau_analysis_wasm-[\w-]+\.js$/.test(path));
-if (!glue) throw new Error("analysis glue not found");
-// The worker hands the module its bytes (`globalThis.__luauWasm`): it
-// fetches nothing itself, which a WebView's request hook might not see.
-const LOADER = 'loadWasmModule(false, new URL("luau_analysis_wasm_bg.wasm", import.meta.url), null, imports)';
-const glueText = analysis.get(glue).toString("utf8");
-if (glueText.split(LOADER).length !== 2) throw new Error("analysis glue: wasm loader not found");
-writeFileSync(
-  join(out, "analysis.js"),
-  glueText.replace(LOADER, "WebAssembly.instantiate(globalThis.__luauWasm, imports).then((r) => r.instance)"),
-);
-const wasm = Buffer.from(analysis.get("dist/luau_analysis_wasm_bg.wasm"));
-patchFastInt(wasm, "LuauTarjanChildLimit", 10000, 15000);
-writeFileSync(join(out, "luau_analysis_wasm_bg.wasm"), wasm);
+// What earlier builds put here (the @luau-rs/luau checker).
+for (const old of ["analysis.js", "luau_analysis_wasm_bg.wasm"]) rmSync(join(out, old), { force: true });
+for (const file of CHECKER_FILES) copyFileSync(join(checkers, file), join(out, file));
+const luauWasm = readFileSync(join(out, "luau-check.wasm"));
+if (luauWasm.length < 1_000_000 || luauWasm.readUInt32LE(0) !== 0x6d736100) {
+  throw new Error("luau-check.wasm does not look like a checker build");
+}
 writeFileSync(join(out, "roblox.d.luau"), roblox(defs));
 writeFileSync(join(out, "stylua.js"), stylua.get("stylua_lib_web.js"));
 writeFileSync(join(out, "stylua_lib_bg.wasm"), stylua.get("stylua_lib_bg.wasm"));
 writeFileSync(
   join(out, "NOTICE.txt"),
   [
-    "Luau type checker: @luau-rs/luau 0.739.0, MIT (luau-rs contributors, Roblox Corporation, Lua.org).",
+    "Luau type checker: Luau 0.746 (https://github.com/luau-lang/luau), MIT, built for WebAssembly unmodified",
+    "  but for the glue in packaging/luau-wasm/luau_check.cpp. Licence: LICENSE-luau.txt.",
+    "Lua syntax checking: Lua 5.5.1 (https://www.lua.org), MIT, built for WebAssembly unmodified",
+    "  but for the glue in packaging/luau-wasm/lua_check.cpp. Licence: LICENSE-lua.txt.",
     `Roblox API definitions: luau-lsp ${DEFS_COMMIT}, MIT (JohnnyMorganz).`,
     "Formatter: StyLua 2.6.0 (@johnnymorganz/stylua), MPL-2.0, unmodified: https://github.com/JohnnyMorganz/StyLua",
     "",
-    "--- @luau-rs/luau LICENSE ---",
-    analysis.get("LICENSE")?.toString("utf8") ?? "",
   ].join("\n"),
 );
 console.log(`luau tools in ${out}`);

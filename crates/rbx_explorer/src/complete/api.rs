@@ -3,6 +3,7 @@
 //! scripts may use, plus Luau's own globals and libraries and the Roblox
 //! data types, which the dump does not describe.
 
+use crate::highlight::Dialect;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -381,14 +382,14 @@ impl Api {
 // ---- what the dump leaves out --------------------------------------------
 
 pub const KEYWORDS: &[&str] = &[
-    "and", "break", "continue", "do", "else", "elseif", "end", "false", "for", "function", "if",
-    "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+    "and", "break", "const", "continue", "do", "else", "elseif", "end", "false", "for", "function",
+    "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
 /// Keywords that are always followed by something on the same line.
 pub const KEYWORDS_SPACED: &[&str] = &[
-    "and", "elseif", "for", "function", "if", "in", "local", "not", "or", "return", "until",
-    "while",
+    "and", "const", "elseif", "for", "function", "if", "in", "local", "not", "or", "return",
+    "until", "while",
 ];
 
 /// Global functions: name and a short signature.
@@ -1021,9 +1022,225 @@ pub fn data_type(name: &str) -> Option<&'static DataType> {
     DATA_TYPES.iter().find(|data| data.name == name)
 }
 
+/// The libraries of the dialect scripts are read as.
+pub fn libraries() -> &'static [(&'static str, &'static [Entry])] {
+    match crate::highlight::dialect() {
+        Dialect::Luau => LIBRARIES,
+        Dialect::Lua55 => LUA_LIBRARIES,
+    }
+}
+
 pub fn library(name: &str) -> Option<&'static [Entry]> {
-    LIBRARIES
+    libraries()
         .iter()
         .find(|(library, _)| *library == name)
         .map(|(_, members)| *members)
 }
+
+/// Lua 5.5's keywords (`global` declares globals; `goto` jumps to a
+/// `::label::`).
+pub const LUA_KEYWORDS: &[&str] = &[
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto",
+    "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+];
+
+pub const LUA_KEYWORDS_SPACED: &[&str] = &[
+    "and", "elseif", "for", "function", "global", "goto", "if", "in", "local", "not", "or",
+    "return", "until", "while",
+];
+
+/// Lua 5.5's basic functions (manual §6.2).
+pub const LUA_GLOBAL_FUNCTIONS: &[(&str, &str)] = &[
+    ("print", "(...)"),
+    ("warn", "(msg, ...)"),
+    ("error", "(message, level?)"),
+    ("assert", "(v, message?)"),
+    ("require", "(modname): any"),
+    ("pairs", "(t)"),
+    ("ipairs", "(t)"),
+    ("next", "(t, key?)"),
+    ("select", "(index, ...)"),
+    ("type", "(v): string"),
+    ("tostring", "(v): string"),
+    ("tonumber", "(e, base?): number"),
+    ("pcall", "(f, ...): boolean, ..."),
+    ("xpcall", "(f, msgh, ...): boolean, ..."),
+    ("getmetatable", "(object)"),
+    ("setmetatable", "(t, mt): table"),
+    ("rawequal", "(v1, v2): boolean"),
+    ("rawget", "(t, k)"),
+    ("rawset", "(t, k, v): table"),
+    ("rawlen", "(v): integer"),
+    ("collectgarbage", "(opt?, ...)"),
+    ("load", "(chunk, chunkname?, mode?, env?)"),
+    ("loadfile", "(filename?, mode?, env?)"),
+    ("dofile", "(filename?)"),
+];
+
+pub const LUA_GLOBAL_OTHER: &[&str] = &["_G", "_VERSION", "self", "arg"];
+
+/// Lua 5.5's standard libraries (manual §6.2–6.10).
+pub const LUA_LIBRARIES: &[(&str, &[Entry])] = &[
+    (
+        "coroutine",
+        &[
+            ("close", 'f', ""),
+            ("create", 'f', ""),
+            ("isyieldable", 'f', ""),
+            ("resume", 'f', ""),
+            ("running", 'f', ""),
+            ("status", 'f', "string"),
+            ("wrap", 'f', ""),
+            ("yield", 'f', ""),
+        ],
+    ),
+    (
+        "debug",
+        &[
+            ("debug", 'f', ""),
+            ("gethook", 'f', ""),
+            ("getinfo", 'f', "table"),
+            ("getlocal", 'f', ""),
+            ("getmetatable", 'f', ""),
+            ("getregistry", 'f', "table"),
+            ("getupvalue", 'f', ""),
+            ("getuservalue", 'f', ""),
+            ("sethook", 'f', ""),
+            ("setlocal", 'f', ""),
+            ("setmetatable", 'f', ""),
+            ("setupvalue", 'f', ""),
+            ("setuservalue", 'f', ""),
+            ("traceback", 'f', "string"),
+            ("upvalueid", 'f', ""),
+            ("upvaluejoin", 'f', ""),
+        ],
+    ),
+    (
+        "io",
+        &[
+            ("close", 'f', ""),
+            ("flush", 'f', ""),
+            ("input", 'f', ""),
+            ("lines", 'f', ""),
+            ("open", 'f', ""),
+            ("output", 'f', ""),
+            ("popen", 'f', ""),
+            ("read", 'f', ""),
+            ("stderr", 'p', ""),
+            ("stdin", 'p', ""),
+            ("stdout", 'p', ""),
+            ("tmpfile", 'f', ""),
+            ("type", 'f', "string"),
+            ("write", 'f', ""),
+        ],
+    ),
+    (
+        "math",
+        &[
+            ("abs", 'f', "number"),
+            ("ceil", 'f', "number"),
+            ("cos", 'f', "number"),
+            ("deg", 'f', "number"),
+            ("exp", 'f', "number"),
+            ("floor", 'f', "number"),
+            ("fmod", 'f', "number"),
+            ("frexp", 'f', "number"),
+            ("huge", 'p', "number"),
+            ("ldexp", 'f', "number"),
+            ("log", 'f', "number"),
+            ("max", 'f', "number"),
+            ("maxinteger", 'p', "number"),
+            ("min", 'f', "number"),
+            ("mininteger", 'p', "number"),
+            ("modf", 'f', "number"),
+            ("pi", 'p', "number"),
+            ("rad", 'f', "number"),
+            ("random", 'f', "number"),
+            ("randomseed", 'f', ""),
+            ("sin", 'f', "number"),
+            ("sqrt", 'f', "number"),
+            ("tan", 'f', "number"),
+            ("acos", 'f', "number"),
+            ("asin", 'f', "number"),
+            ("atan", 'f', "number"),
+            ("tointeger", 'f', "number"),
+            ("type", 'f', "string"),
+            ("ult", 'f', ""),
+        ],
+    ),
+    (
+        "os",
+        &[
+            ("clock", 'f', "number"),
+            ("date", 'f', ""),
+            ("difftime", 'f', "number"),
+            ("execute", 'f', ""),
+            ("exit", 'f', ""),
+            ("getenv", 'f', "string"),
+            ("remove", 'f', ""),
+            ("rename", 'f', ""),
+            ("setlocale", 'f', "string"),
+            ("time", 'f', "number"),
+            ("tmpname", 'f', "string"),
+        ],
+    ),
+    (
+        "package",
+        &[
+            ("config", 'p', "string"),
+            ("cpath", 'p', "string"),
+            ("loaded", 'p', "table"),
+            ("loadlib", 'f', ""),
+            ("path", 'p', "string"),
+            ("preload", 'p', "table"),
+            ("searchers", 'p', "table"),
+            ("searchpath", 'f', ""),
+        ],
+    ),
+    (
+        "string",
+        &[
+            ("byte", 'f', "number"),
+            ("char", 'f', "string"),
+            ("dump", 'f', "string"),
+            ("find", 'f', "number"),
+            ("format", 'f', "string"),
+            ("gmatch", 'f', ""),
+            ("gsub", 'f', "string"),
+            ("len", 'f', "number"),
+            ("lower", 'f', "string"),
+            ("match", 'f', "string"),
+            ("pack", 'f', "string"),
+            ("packsize", 'f', "number"),
+            ("rep", 'f', "string"),
+            ("reverse", 'f', "string"),
+            ("sub", 'f', "string"),
+            ("unpack", 'f', ""),
+            ("upper", 'f', "string"),
+        ],
+    ),
+    (
+        "table",
+        &[
+            ("concat", 'f', "string"),
+            ("create", 'f', "table"),
+            ("insert", 'f', ""),
+            ("move", 'f', "table"),
+            ("pack", 'f', "table"),
+            ("remove", 'f', ""),
+            ("sort", 'f', ""),
+            ("unpack", 'f', ""),
+        ],
+    ),
+    (
+        "utf8",
+        &[
+            ("char", 'f', "string"),
+            ("charpattern", 'p', "string"),
+            ("codepoint", 'f', "number"),
+            ("codes", 'f', ""),
+            ("len", 'f', "number"),
+            ("offset", 'f', "number"),
+        ],
+    ),
+];

@@ -324,3 +324,24 @@ fn the_editor_s_line_state_gives_the_same_answer() {
         assert_eq!(slow, fast);
     }
 }
+
+#[test]
+fn plain_lua_completes_lua() {
+    use crate::highlight::{set_dialect, Dialect};
+    let before = set_dialect(Dialect::Lua55);
+    assert!(has("go|", "goto"));
+    assert!(has("glo|", "global"));
+    assert!(has("utf|", "utf8"));
+    assert!(has("string.|", "pack"));
+    assert!(has("io.|", "write"));
+    // Nothing of Roblox's, nor Luau's own words.
+    assert!(!has("wor|", "workspace"));
+    assert!(!has("ta|", "task"));
+    assert!(!has("cont|", "continue"));
+    assert!(!has(r#"game:GetService("Play|")"#, "Players"));
+    set_dialect(Dialect::Luau);
+    assert!(has("wor|", "workspace"));
+    assert!(has("cons|", "const"));
+    assert!(has("cont|", "continue"));
+    set_dialect(before);
+}

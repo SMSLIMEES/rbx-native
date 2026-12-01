@@ -597,6 +597,9 @@ impl Diag {
     pub fn kind_label(&self) -> String {
         match (self.lint, self.error) {
             (true, _) => format!("{} {}", tr!("Совет", "Lint"), self.code),
+            (false, true) if self.code == "syntax" => {
+                tr!("Синтаксическая ошибка", "Syntax error").to_string()
+            }
             (false, true) => tr!("Ошибка типа", "Type error").to_string(),
             (false, false) => tr!("Предупреждение", "Warning").to_string(),
         }
@@ -644,6 +647,51 @@ pub fn parse_diags(json: &str, place: Option<&PlaceTypes>) -> Vec<Diag> {
     });
     out.dedup_by(|a, b| a.line == b.line && a.col == b.col && a.message == b.message);
     out
+}
+
+/// Lua 5.5's answer for a script that does not compile ("chunk:12:
+/// unexpected symbol near 'x'", see packaging/luau-wasm/lua_check.cpp) as a
+/// diagnostic: the line Lua names (1-based there), and in it the token the
+/// message is "near" if it can be found there, else the whole line.
+pub fn lua_diag(message: &str, text: &str) -> Option<Diag> {
+    let rest = message.strip_prefix("chunk:")?;
+    let (line, what) = rest.split_once(':')?;
+    let line: usize = line.trim().parse().ok()?;
+    let what = what.trim();
+    let starts = crate::textops::line_starts(text);
+    let index = line.saturating_sub(1).min(starts.len().saturating_sub(1));
+    let body = crate::textops::line_text(text, &starts, index);
+    let first = body.len() - body.trim_start().len();
+    let (from, to) = match what.rsplit_once(" near ") {
+        Some((_, "<eof>")) => (body.trim_end().len(), body.len()),
+        Some((_, near)) => {
+            let token = near
+                .strip_prefix('\'')
+                .and_then(|t| t.strip_suffix('\''))
+                .unwrap_or(near);
+            match body.find(token).filter(|_| !token.is_empty()) {
+                Some(at) => (at, at + token.len()),
+                None => (first, body.len()),
+            }
+        }
+        None => (first, body.len()),
+    };
+    let (from, to) = if from >= to {
+        // An empty line or the end of one: something to point at.
+        (from.min(body.len()), (from + 1).min(body.len()).max(from))
+    } else {
+        (from, to)
+    };
+    Some(Diag {
+        line: index,
+        col: crate::textops::utf16_of(body, from),
+        end_line: index,
+        end_col: crate::textops::utf16_of(body, to).max(crate::textops::utf16_of(body, from) + 1),
+        error: true,
+        lint: false,
+        code: "syntax".to_string(),
+        message: what.to_string(),
+    })
 }
 
 /// The script's mode comment: `--!strict`, `--!nonstrict`, `--!nocheck`.
@@ -720,6 +768,30 @@ pub fn changed_lines(old: &str, new: &str) -> (usize, usize, isize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lua_errors_point_at_what_they_are_near() {
+        let text = "local a = 1\nlocal b = = 2\nprint(b)";
+        let diag = lua_diag("chunk:2: unexpected symbol near '='", text).unwrap();
+        assert_eq!((diag.line, diag.col, diag.end_col), (1, 8, 9));
+        assert!(diag.error);
+        assert_eq!(diag.message, "unexpected symbol near '='");
+        // The end of the script: the end of its last line.
+        let text = "if x then\n  print(1)";
+        let diag = lua_diag(
+            "chunk:2: 'end' expected (to close 'if' at line 1) near <eof>",
+            text,
+        )
+        .unwrap();
+        assert_eq!((diag.line, diag.col, diag.end_col), (1, 10, 11));
+        // A token not on the line: all of it, from its first non-space.
+        let diag = lua_diag("chunk:1: something odd", "  x y").unwrap();
+        assert_eq!((diag.line, diag.col, diag.end_col), (0, 2, 5));
+        // Columns count UTF-16 units, as the editor's do.
+        let diag = lua_diag("chunk:1: unexpected symbol near '@'", "local я = @").unwrap();
+        assert_eq!(diag.col, 10);
+        assert!(lua_diag("garbage", "x").is_none());
+    }
+
     #[test]
     fn changed_lines_survives_a_changed_letter_inside_a_character() {
         // «а» is d0 b0 and «б» d0 b1: the common prefix ends mid-character.

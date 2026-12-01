@@ -512,6 +512,16 @@ impl Context<'_> {
                 return ty;
             }
         }
+        // Plain Lua: its libraries, nothing of Roblox's.
+        if self.lua() {
+            return match api::libraries()
+                .iter()
+                .find(|(library, _)| *library == name)
+            {
+                Some((library, _)) => Ty::Library(library),
+                None => Ty::Unknown,
+            };
+        }
         if let Some(world) = self.world {
             match name {
                 "game" | "Game" => return Ty::Object(Node::Game, "DataModel".into()),
@@ -540,7 +550,10 @@ impl Context<'_> {
             "Instance" => return Ty::InstanceStatic,
             _ => {}
         }
-        if let Some((library, _)) = api::LIBRARIES.iter().find(|(library, _)| *library == name) {
+        if let Some((library, _)) = api::libraries()
+            .iter()
+            .find(|(library, _)| *library == name)
+        {
             return Ty::Library(library);
         }
         if let Some(data) = data_type(name).filter(|data| !data.statics.is_empty()) {
@@ -1095,6 +1108,10 @@ impl Context<'_> {
 
     /// Inside `GetService("…")`, `Instance.new("…")`, `IsA("…")`.
     fn string_candidates(&self, open: usize) -> Option<Vec<Suggestion>> {
+        // Class and service names are Roblox's.
+        if self.lua() {
+            return None;
+        }
         let before = self.text[..open].trim_end();
         let paren = before.strip_suffix('(')?.trim_end();
         let bytes = paren.as_bytes();
@@ -1176,8 +1193,58 @@ impl Context<'_> {
         )
     }
 
+    /// Whether the script is plain Lua 5.5 (see [`crate::highlight::Dialect`]).
+    fn lua(&self) -> bool {
+        crate::highlight::dialect() == crate::highlight::Dialect::Lua55
+    }
+
+    /// [`Context::plain_candidates`] for plain Lua: its keywords, basic
+    /// functions and libraries, and the script's own names.
+    fn lua_candidates(&self, start: usize, end: usize) -> Vec<Suggestion> {
+        let mut out = Vec::new();
+        for keyword in api::LUA_KEYWORDS {
+            let insert = if api::LUA_KEYWORDS_SPACED.contains(keyword) {
+                format!("{keyword} ")
+            } else {
+                (*keyword).to_string()
+            };
+            out.push(Suggestion {
+                label: (*keyword).to_string(),
+                insert,
+                back: 0,
+                kind: Kind::Keyword,
+                detail: String::new(),
+            });
+        }
+        for (name, signature) in api::LUA_GLOBAL_FUNCTIONS {
+            out.push(Suggestion {
+                label: (*name).to_string(),
+                insert: format!("{name}()"),
+                back: 1,
+                kind: Kind::Function,
+                detail: (*signature).to_string(),
+            });
+        }
+        for name in api::LUA_GLOBAL_OTHER {
+            out.push(named(name, Kind::Variable, ""));
+        }
+        for (name, _) in api::LUA_LIBRARIES {
+            out.push(named(name, Kind::Library, tr!("библиотека", "library")));
+        }
+        let taken: BTreeSet<String> = out.iter().map(|item| item.label.clone()).collect();
+        for word in self.words(start, end) {
+            if !taken.contains(&word) {
+                out.push(named(&word, Kind::Variable, ""));
+            }
+        }
+        out
+    }
+
     /// Plain names: keywords, globals, libraries, the script's own words.
     fn plain_candidates(&self, start: usize, end: usize) -> Vec<Suggestion> {
+        if self.lua() {
+            return self.lua_candidates(start, end);
+        }
         let mut out = Vec::new();
         for keyword in api::KEYWORDS {
             let insert = if api::KEYWORDS_SPACED.contains(keyword) {

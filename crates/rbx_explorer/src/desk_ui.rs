@@ -236,9 +236,13 @@ pub fn desk_screen(
     );
     let _ = write!(
         out,
-        "<footer class=\"status-bar\" id=\"status\"><span class=\"sb-item\" id=\"sb-state\">{}</span><button class=\"sb-item st\" data-act=\"bottom-problems\" id=\"sb-diag\">{}</button><span class=\"grow\"></span><span class=\"sb-item\" id=\"sb-pos\"></span><span class=\"sb-item\" id=\"sb-mode\">Luau</span></footer></section>",
+        "<footer class=\"status-bar\" id=\"status\"><span class=\"sb-item\" id=\"sb-state\">{}</span><button class=\"sb-item st\" data-act=\"bottom-problems\" id=\"sb-diag\">{}</button><span class=\"grow\"></span><span class=\"sb-item\" id=\"sb-pos\"></span><button class=\"sb-item st\" data-act=\"dialect-toggle\" id=\"sb-mode\" title=\"{}\">Luau</button></footer></section>",
         tr!("Готово", "Ready"),
-        status_counts(0, 0)
+        status_counts(0, 0),
+        tr!(
+            "Язык скрипта: Luau или Lua 5.5 (нажмите, чтобы переключить)",
+            "Script language: Luau or Lua 5.5 (click to switch)"
+        )
     );
     out
 }
