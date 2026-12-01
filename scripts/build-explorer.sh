@@ -20,4 +20,7 @@ wasm-bindgen --target web --no-typescript \
   "$target/wasm32-unknown-unknown/release/rbx_explorer.wasm"
 # The editor's font (OFL, see assets/fonts/OFL-JetBrainsMono.txt).
 cp assets/fonts/JetBrainsMono-Regular.ttf assets/fonts/OFL-JetBrainsMono.txt "$pkg/"
+# Luau's type checker, Roblox's API as Luau types, and StyLua (pinned and
+# hash-checked downloads; see the script). Needs Node 18+.
+node scripts/fetch-luau-tools.mjs "$pkg/luau"
 echo "built crates/rbx_explorer/web — serve it with: python3 -m http.server -d crates/rbx_explorer/web 8080"

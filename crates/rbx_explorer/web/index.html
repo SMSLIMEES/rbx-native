@@ -21,8 +21,10 @@
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     // The language picked in settings, else the system's: Russian for
     // Russian and its neighbours' locales, English for everyone else.
-    var lang = null, css = "";
-    try { lang = localStorage.getItem("lang"); css = localStorage.getItem("look-css") || ""; } catch (e) {}
+    var lang = null, css = "", look = null;
+    try { lang = localStorage.getItem("lang"); css = localStorage.getItem("look-css") || ""; look = localStorage.getItem("style"); } catch (e) {}
+    // The program's style (settings): Material, Fluent, Studio or IDE.
+    document.documentElement.dataset.style = /^(fluent|studio|ide)$/.test(look || "") ? look : "material";
     if (!lang) {
       var sys = (navigator.language || "en").toLowerCase();
       lang = /^(ru|uk|be|kk|ky|uz|tg|hy|az|ka)\b/.test(sys) ? "ru" : "en";
@@ -50,6 +52,7 @@
 // Framework and keeps the recent list; in a plain browser a file input and
 // a download stand in.
 import init, * as app from "./pkg/rbx_explorer.js";
+import * as luau from "./luau.js";
 
 const android = window.Android || null;
 const fileInput = document.getElementById("file");
@@ -170,6 +173,8 @@ window.rbxHost = {
     }
   },
 };
+// Type checking and formatting (web/luau.js).
+luau.install(window.rbxHost, app);
 
 fileInput.addEventListener("change", async () => {
   const file = fileInput.files[0];

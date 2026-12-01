@@ -1,0 +1,817 @@
+//! Type checking and formatting, as the page sees it: asking the worker
+//! (`web/luau.js`) to check the shown script, drawing what it found
+//! (underlines, the Problems panel, the status bar, the phone's chip),
+//! and formatting with StyLua. What the checker is told is
+//! [`crate::typecheck`]'s.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use rbx_dom::Ref;
+use wasm_bindgen::prelude::*;
+use web_sys::{Element, MouseEvent};
+
+use super::{dom, with_app, App, Screen};
+use crate::complete::api::Api;
+use crate::desk_ui::{self, Bottom};
+use crate::typecheck::{self, Diag, Known, PlaceTypes};
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = luauStart)]
+    fn luau_start();
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = luauPlace)]
+    fn luau_place(generation: u32, defs: &str);
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = luauCheck)]
+    fn luau_check(request: &str) -> bool;
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = luauStop)]
+    fn luau_stop();
+    #[wasm_bindgen(js_namespace = rbxHost, js_name = luauFormat)]
+    fn luau_format(seq: u32, source: &str);
+}
+
+/// Where the checker is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Status {
+    /// Not loaded yet (it loads with the first script opened).
+    Idle,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// How long to wait after a key press before checking.
+const CHECK_DELAY: i32 = 450;
+/// Lines the Output panel keeps.
+const LOG_LIMIT: usize = 300;
+
+pub(super) struct Luau {
+    /// The setting: check scripts at all.
+    pub on: bool,
+    pub status: Status,
+    known: Option<Known>,
+    place: Option<PlaceTypes>,
+    /// The document revision the place types were made from.
+    place_revision: Option<(u32, u64)>,
+    /// Counts opened documents, so a new one gets new place types.
+    pub document_serial: u32,
+    generation: u32,
+    seq: u32,
+    /// Checks under way: the script and the text checked.
+    pending: HashMap<u32, (Ref, String)>,
+    timer: Option<i32>,
+    /// What the checker found, per script.
+    pub diags: HashMap<Ref, Vec<Diag>>,
+    /// The mode of each checked script (`strict`…).
+    modes: HashMap<Ref, &'static str>,
+    format: Option<(u32, Ref, String)>,
+    /// The Output panel's lines.
+    pub log: Vec<String>,
+    /// The diagnostic the note shows (a point in `#text-area`).
+    tip: Option<(usize, usize)>,
+}
+
+impl Luau {
+    pub fn new() -> Luau {
+        Luau {
+            on: dom::storage_get("typecheck").as_deref() != Some("off"),
+            status: Status::Idle,
+            known: None,
+            place: None,
+            place_revision: None,
+            document_serial: 0,
+            generation: 0,
+            seq: 0,
+            pending: HashMap::new(),
+            timer: None,
+            diags: HashMap::new(),
+            modes: HashMap::new(),
+            format: None,
+            log: Vec::new(),
+            tip: None,
+        }
+    }
+}
+
+fn clock() -> String {
+    let date = js_sys::Date::new_0();
+    format!(
+        "{:02}:{:02}:{:02}",
+        date.get_hours(),
+        date.get_minutes(),
+        date.get_seconds()
+    )
+}
+
+// ---- calls from web/luau.js ---------------------------------------------
+
+/// The checker's state: `loading`, `ready` (with what its definitions
+/// declare and how long they took), `failed`, `error`, `place`.
+#[wasm_bindgen]
+pub fn rbx_luau_status(kind: String, info: String) {
+    with_app(|app| app.luau_status(&kind, &info));
+}
+
+/// What the checker found in check `seq`.
+#[wasm_bindgen]
+pub fn rbx_luau_result(seq: u32, diagnostics: String) {
+    with_app(|app| app.luau_result(seq, &diagnostics));
+}
+
+/// StyLua's answer to format request `seq`: the new text, or the error.
+#[wasm_bindgen]
+pub fn rbx_formatted(seq: u32, ok: bool, text: String) {
+    with_app(|app| app.formatted(seq, ok, &text));
+}
+
+impl App {
+    /// Adds a line to the Output panel.
+    pub(super) fn log(&mut self, line: &str) {
+        self.luau.log.push(format!("[{}] {line}", clock()));
+        if self.luau.log.len() > LOG_LIMIT {
+            let extra = self.luau.log.len() - LOG_LIMIT;
+            self.luau.log.drain(..extra);
+        }
+        if self.bottom == Some(Bottom::Output) {
+            self.draw_bottom();
+        }
+    }
+
+    /// A new document: forget the old one's types and findings.
+    pub(super) fn luau_new_document(&mut self) {
+        self.luau.document_serial += 1;
+        self.luau.place = None;
+        self.luau.place_revision = None;
+        self.luau.pending.clear();
+        self.luau.diags.clear();
+        self.luau.modes.clear();
+    }
+
+    /// A script's editor is on screen: show what is known about it, load
+    /// the checker if it is not, and check soon.
+    pub(super) fn luau_attach(&mut self) {
+        let Some(referent) = self.editor.as_ref().map(|editor| editor.referent) else {
+            self.draw_luau_status();
+            return;
+        };
+        if let (Some(editor), Some(diags)) = (self.editor.as_mut(), self.luau.diags.get(&referent))
+        {
+            editor.set_diags(diags.clone());
+        }
+        self.luau.tip = None;
+        self.draw_luau_status();
+        if !self.luau.on {
+            return;
+        }
+        if self.luau.status == Status::Idle {
+            self.luau.status = Status::Loading;
+            self.log(tr!(
+                "Загрузка проверки типов Luau…",
+                "Loading the Luau type checker…"
+            ));
+            self.draw_luau_status();
+            luau_start();
+        }
+        self.schedule_check(60);
+    }
+
+    /// Checks the shown script `delay` ms from now (again, if one was due).
+    pub(super) fn schedule_check(&mut self, delay: i32) {
+        if !self.luau.on {
+            return;
+        }
+        if let Some(timer) = self.luau.timer.take() {
+            dom::clear_timeout(timer);
+        }
+        self.luau.timer = Some(dom::timeout(delay, || {
+            with_app(|app| {
+                app.luau.timer = None;
+                app.run_check();
+            });
+        }));
+    }
+
+    /// After the shown script's text changed.
+    pub(super) fn luau_after_edit(&mut self) {
+        if let Some(editor) = self.editor.as_ref() {
+            self.luau
+                .diags
+                .insert(editor.referent, editor.diags.clone());
+        }
+        self.luau.tip = None;
+        dom::set_hidden("dtip", true);
+        self.schedule_check(CHECK_DELAY);
+        self.draw_luau_status();
+    }
+
+    /// Sends the shown script (and the modules it requires) to the checker.
+    fn run_check(&mut self) {
+        if self.luau.status != Status::Ready {
+            return;
+        }
+        let (Some(document), Some(editor), Some(known)) = (
+            self.document.as_ref(),
+            self.editor.as_ref(),
+            self.luau.known.as_ref(),
+        ) else {
+            return;
+        };
+        let referent = editor.referent;
+        let mode = typecheck::mode_of(&editor.text);
+        self.luau.modes.insert(referent, mode);
+        if mode == "nocheck" {
+            self.luau.diags.insert(referent, Vec::new());
+            if let Some(editor) = self.editor.as_mut() {
+                editor.set_diags(Vec::new());
+            }
+            self.draw_luau_status();
+            return;
+        }
+        let dom_ = document.dom();
+        let api = Api::shared();
+        let key = (self.luau.document_serial, document.revision());
+        if self.luau.place_revision != Some(key) || self.luau.place.is_none() {
+            self.luau.generation += 1;
+            let place = PlaceTypes::build(dom_, self.luau.generation, known, api);
+            luau_place(place.generation, &place.defs);
+            self.luau.place = Some(place);
+            self.luau.place_revision = Some(key);
+        }
+        let Some(place) = self.luau.place.as_ref() else {
+            return;
+        };
+        let kind_of = |r: Ref| {
+            if dom_.get(r).is_some_and(|i| i.class() == "ModuleScript") {
+                "module"
+            } else {
+                "script"
+            }
+        };
+        let main = typecheck::rewrite(&editor.text, dom_, referent, known);
+        let mut modules = Vec::new();
+        let mut seen: HashSet<Ref> = HashSet::from([referent]);
+        let mut queue: VecDeque<Ref> = main.requires.iter().copied().collect();
+        while let Some(module) = queue.pop_front() {
+            if !seen.insert(module) || modules.len() >= typecheck::MODULE_LIMIT {
+                continue;
+            }
+            let Some(source) = document.source(module) else {
+                continue;
+            };
+            let rewritten = typecheck::rewrite(&source, dom_, module, known);
+            queue.extend(rewritten.requires.iter().copied());
+            modules.push(serde_json::json!({
+                "name": typecheck::module_name(module),
+                "kind": kind_of(module),
+                "env": place.env_name(module),
+                "envDefs": place.env_defs(module),
+                "source": rewritten.source,
+            }));
+        }
+        self.luau.seq += 1;
+        let seq = self.luau.seq;
+        let request = serde_json::json!({
+            "seq": seq,
+            "name": typecheck::module_name(referent),
+            "kind": kind_of(referent),
+            "env": place.env_name(referent),
+            "envDefs": place.env_defs(referent),
+            "source": main.source,
+            "modules": modules,
+        });
+        if luau_check(&request.to_string()) {
+            self.luau
+                .pending
+                .insert(seq, (referent, editor.text.clone()));
+        }
+    }
+
+    fn luau_status(&mut self, kind: &str, info: &str) {
+        match kind {
+            "loading" => self.luau.status = Status::Loading,
+            "ready" => {
+                let (known, ms) = info.rsplit_once('\n').unwrap_or((info, "0"));
+                self.luau.known = Some(Known::from_json(known));
+                self.luau.status = Status::Ready;
+                let seconds = ms.parse::<f64>().unwrap_or(0.0) / 1000.0;
+                self.log(&trf!(
+                    "Проверка типов Luau готова (API Roblox загружен за {:.1} с).",
+                    "Luau type checker ready (Roblox API read in {:.1} s).",
+                    seconds
+                ));
+                self.run_check();
+            }
+            "failed" => {
+                self.luau.status = Status::Failed(info.to_string());
+                self.log(&trf!(
+                    "Проверка типов недоступна: {}",
+                    "Type checking is unavailable: {}",
+                    info
+                ));
+            }
+            "error" => self.log(info),
+            _ => {}
+        }
+        self.draw_luau_status();
+    }
+
+    fn luau_result(&mut self, seq: u32, json: &str) {
+        let Some((referent, text)) = self.luau.pending.remove(&seq) else {
+            return;
+        };
+        // Older answers than one already shown are dropped.
+        self.luau.pending.retain(|other, _| *other > seq);
+        let diags = typecheck::parse_diags(json, self.luau.place.as_ref());
+        let fresh = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.referent == referent && editor.text == text);
+        let shown = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.referent == referent);
+        if shown && !fresh {
+            // Typed since: the next check is due anyway.
+            return;
+        }
+        self.luau.diags.insert(referent, diags.clone());
+        if fresh {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.set_diags(diags);
+            }
+            self.refresh_tip();
+        }
+        self.draw_luau_status();
+    }
+
+    /// Counts in the status bar, the activity bar, the phone's chip; the
+    /// Problems panel; the checker's state.
+    pub(super) fn draw_luau_status(&mut self) {
+        let shown = self.editor.as_ref().map(|editor| editor.referent);
+        let (errors, warnings) =
+            shown
+                .and_then(|r| self.luau.diags.get(&r))
+                .map_or((0, 0), |diags| {
+                    let errors = diags.iter().filter(|d| d.error).count();
+                    (errors, diags.len() - errors)
+                });
+        let total: usize = self.luau.diags.values().map(Vec::len).sum();
+        if self.screen == Screen::Editor {
+            let chip = (errors + warnings > 0).then(|| desk_ui::status_counts(errors, warnings));
+            match chip {
+                Some(html) => {
+                    dom::set_html("ed-diag", &html);
+                    dom::set_hidden("ed-diag", false);
+                }
+                None => dom::set_hidden("ed-diag", true),
+            }
+            return;
+        }
+        if !self.desktop || self.screen != Screen::Doc {
+            return;
+        }
+        dom::set_html("sb-diag", &desk_ui::status_counts(errors, warnings));
+        dom::set_html("act-diag", &total.to_string());
+        dom::set_hidden("act-diag", total == 0);
+        dom::set_html(
+            "bt-diag",
+            &if total > 0 {
+                total.to_string()
+            } else {
+                String::new()
+            },
+        );
+        let state = match &self.luau.status {
+            _ if !self.luau.on => tr!("Готово", "Ready").to_string(),
+            Status::Idle | Status::Ready => tr!("Готово", "Ready").to_string(),
+            Status::Loading => format!(
+                "<span class=\"spin\"></span>{}",
+                tr!("Загрузка проверки типов…", "Loading the type checker…")
+            ),
+            Status::Failed(_) => {
+                tr!("Проверка типов недоступна", "Type checking unavailable").to_string()
+            }
+        };
+        dom::set_html("sb-state", &state);
+        let mode = shown
+            .and_then(|r| self.luau.modes.get(&r).copied())
+            .or_else(|| {
+                self.editor
+                    .as_ref()
+                    .map(|editor| typecheck::mode_of(&editor.text))
+            });
+        dom::set_html(
+            "sb-mode",
+            &match (mode, self.luau.on) {
+                (Some(mode), true) => format!("Luau · {mode}"),
+                _ => "Luau".to_string(),
+            },
+        );
+        if self.bottom == Some(Bottom::Problems) {
+            self.draw_bottom();
+        }
+    }
+
+    /// The caret's line and column in the status bar, and the function
+    /// it is in in the breadcrumb.
+    pub(super) fn draw_caret_status(&mut self) {
+        if !self.desktop || self.screen != Screen::Doc {
+            return;
+        }
+        let Some(editor) = self.editor.as_ref() else {
+            dom::set_html("sb-pos", "");
+            return;
+        };
+        let (line, column) = editor.caret_position();
+        dom::set_html(
+            "sb-pos",
+            &trf!("Стр {}, Кол {}", "Ln {}, Col {}", line, column),
+        );
+        self.draw_crumbs();
+    }
+
+    /// The breadcrumb over the code (desktop).
+    pub(super) fn draw_crumbs(&mut self) {
+        let (Some(document), Some(editor)) = (self.document.as_ref(), self.editor.as_ref()) else {
+            dom::set_html("crumbs", "");
+            dom::set_html("cmd-t", tr!("Найти скрипт", "Find a script"));
+            return;
+        };
+        let starts = crate::textops::line_starts(&editor.text);
+        let line = editor.caret_position().0 - 1;
+        let scope = crate::textops::enclosing_function(&editor.text, &starts, line);
+        dom::set_html(
+            "crumbs",
+            &desk_ui::crumbs(document, editor.referent, scope.as_deref()),
+        );
+        let names = crate::explorer::path_names(document.dom(), editor.referent);
+        let short = names
+            .iter()
+            .rev()
+            .take(2)
+            .rev()
+            .map(|name| crate::ui::esc(name))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        dom::set_html("cmd-t", &short);
+    }
+
+    /// The panel under the code, as `self.bottom` says.
+    pub(super) fn draw_bottom(&mut self) {
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        dom::set_hidden("bottom", self.bottom.is_none());
+        for (act, on) in [
+            ("bottom-problems", self.bottom == Some(Bottom::Problems)),
+            ("bottom-output", self.bottom == Some(Bottom::Output)),
+        ] {
+            if let Some(root) = dom::by_id("desk") {
+                if let Ok(Some(tab)) = root.query_selector(&format!(".btab[data-act=\"{act}\"]")) {
+                    let _ = tab.class_list().toggle_with_force("on", on);
+                }
+                if let Ok(Some(button)) =
+                    root.query_selector(&format!(".act-btn[data-act=\"{act}\"]"))
+                {
+                    let _ = button.class_list().toggle_with_force("on", on);
+                }
+            }
+        }
+        let html = match self.bottom {
+            None => return,
+            Some(Bottom::Output) => desk_ui::output_list(&self.luau.log),
+            Some(Bottom::Problems) => {
+                let mut entries: Vec<(Ref, &[Diag])> = Vec::new();
+                let shown = self.editor.as_ref().map(|editor| editor.referent);
+                // The shown script first, then the other tabs.
+                for referent in shown.into_iter().chain(self.tabs.iter().copied()) {
+                    if entries.iter().any(|(r, _)| *r == referent) {
+                        continue;
+                    }
+                    if let Some(diags) = self.luau.diags.get(&referent) {
+                        entries.push((referent, diags.as_slice()));
+                    }
+                }
+                desk_ui::problems_list(document, &entries, &self.luau_note())
+            }
+        };
+        dom::set_html("bottom-body", &html);
+        if self.bottom == Some(Bottom::Output) {
+            if let Some(body) = dom::html_by_id("bottom-body") {
+                body.set_scroll_top(body.scroll_height());
+            }
+        }
+    }
+
+    /// Why the Problems list may be empty.
+    fn luau_note(&self) -> String {
+        match &self.luau.status {
+            _ if !self.luau.on => tr!(
+                "Проверка типов выключена в настройках.",
+                "Type checking is off in the settings."
+            )
+            .to_string(),
+            Status::Loading => tr!(
+                "Проверка типов загружается…",
+                "The type checker is loading…"
+            )
+            .to_string(),
+            Status::Failed(why) => trf!(
+                "Проверка типов недоступна: {}",
+                "Type checking is unavailable: {}",
+                why
+            ),
+            _ => String::new(),
+        }
+    }
+
+    /// Opens or switches the bottom panel; the same tab again closes it.
+    pub(super) fn toggle_bottom(&mut self, which: Option<Bottom>) {
+        self.bottom = if which == self.bottom { None } else { which };
+        dom::storage_set("bottom", self.bottom.map_or("", Bottom::key));
+        self.draw_bottom();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.draw(true);
+        }
+    }
+
+    /// A problem was clicked: its script, at its place.
+    pub(super) fn go_to_problem(&mut self, element: &Element) {
+        let Some(referent) = element
+            .get_attribute("data-ref")
+            .and_then(|value| value.parse::<u32>().ok())
+            .map(Ref::new)
+        else {
+            return;
+        };
+        let (line, col) = element
+            .get_attribute("data-key")
+            .and_then(|key| {
+                let (line, col) = key.split_once(':')?;
+                Some((line.parse::<usize>().ok()?, col.parse::<usize>().ok()?))
+            })
+            .unwrap_or((0, 0));
+        self.close_overlay();
+        if self.desktop
+            && self.screen == Screen::Doc
+            && self.editor.as_ref().map(|editor| editor.referent) != Some(referent)
+        {
+            self.open_tab(referent);
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            if editor.referent == referent {
+                let offset = editor.offset_at(line, col);
+                editor.go_to_offset(offset);
+                if let Some(textarea) = dom::textarea("ta") {
+                    let _ = textarea.focus();
+                }
+            }
+        }
+        self.refresh_tip();
+    }
+
+    /// The phone's list of problems (the chip in the editor's bar).
+    pub(super) fn show_problems_sheet(&mut self) {
+        let (Some(document), Some(editor)) = (self.document.as_ref(), self.editor.as_ref()) else {
+            return;
+        };
+        let diags = self
+            .luau
+            .diags
+            .get(&editor.referent)
+            .cloned()
+            .unwrap_or_default();
+        let list =
+            desk_ui::problems_list(document, &[(editor.referent, &diags)], &self.luau_note());
+        let html = format!(
+            "<div class=\"scrim\" data-act=\"dismiss\"></div><div class=\"sheet problems-sheet\" id=\"sheet\" role=\"dialog\"><div class=\"handle\"></div><div class=\"sheet-title\">{}</div><div class=\"body\">{list}</div></div>",
+            tr!("Проблемы", "Problems")
+        );
+        dom::set_html("overlay", &html);
+        self.overlay = super::Overlay::Sheet;
+    }
+
+    /// The mouse moved over the code: the note of what is under it.
+    pub(super) fn editor_hover(&mut self, mouse: &MouseEvent) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        if editor.diags.is_empty() {
+            return;
+        }
+        let on_code = mouse
+            .target()
+            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<Element>(t).ok())
+            .is_some_and(|t| t.id() == "ta");
+        let found = on_code
+            .then(|| dom::by_id("text-area"))
+            .flatten()
+            .and_then(|area| {
+                let rect = area.get_bounding_client_rect();
+                let x = f64::from(mouse.client_x()) - rect.left();
+                let y = f64::from(mouse.client_y()) - rect.top();
+                editor
+                    .diag_at_point(x, y)
+                    .map(|(diag, left, top)| (diag.clone(), left, top))
+            });
+        self.show_tip(found);
+    }
+
+    /// The caret moved: the note of what it is on, if anything.
+    pub(super) fn refresh_tip(&mut self) {
+        let found = self.editor.as_ref().and_then(|editor| {
+            let caret = editor.caret()?;
+            editor
+                .diag_at(caret)
+                .map(|(diag, left, top)| (diag.clone(), left, top))
+        });
+        self.show_tip(found);
+    }
+
+    fn show_tip(&mut self, found: Option<(Diag, f64, f64)>) {
+        match found {
+            Some((diag, left, top)) => {
+                let key = (diag.line, diag.col);
+                if self.luau.tip == Some(key) {
+                    return;
+                }
+                self.luau.tip = Some(key);
+                let message = diag
+                    .message
+                    .lines()
+                    .map(crate::ui::esc)
+                    .collect::<Vec<_>>()
+                    .join("<br>");
+                dom::set_html(
+                    "dtip",
+                    &format!(
+                        "<div class=\"dt-k {}\">{}</div><div class=\"dt-m\">{message}</div>",
+                        if diag.error { "e" } else { "w" },
+                        crate::ui::esc(&diag.kind_label())
+                    ),
+                );
+                dom::set_style_id("dtip", "left", &format!("{}px", left.max(4.0)));
+                dom::set_style_id("dtip", "top", &format!("{}px", top + 2.0));
+                dom::set_hidden("dtip", false);
+            }
+            None => {
+                if self.luau.tip.take().is_some() {
+                    dom::set_hidden("dtip", true);
+                }
+            }
+        }
+    }
+
+    /// The type check setting changed.
+    pub(super) fn set_typecheck(&mut self, on: bool) {
+        self.luau.on = on;
+        dom::storage_set("typecheck", if on { "on" } else { "off" });
+        if !on {
+            luau_stop();
+            self.luau.status = Status::Idle;
+            self.luau.known = None;
+            self.luau.place = None;
+            self.luau.place_revision = None;
+            self.luau.pending.clear();
+            self.luau.diags.clear();
+            if let Some(editor) = self.editor.as_mut() {
+                editor.set_diags(Vec::new());
+            }
+        }
+    }
+
+    // ---- formatting ------------------------------------------------------
+
+    /// Formats the shown script with StyLua (tabs, as Studio indents).
+    pub(super) fn format_script(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            self.snack(tr!(
+                "Откройте скрипт, чтобы его отформатировать",
+                "Open a script to format it"
+            ));
+            return;
+        };
+        self.luau.seq += 1;
+        let seq = self.luau.seq;
+        self.luau.format = Some((seq, editor.referent, editor.text.clone()));
+        luau_format(seq, &editor.text);
+    }
+
+    fn formatted(&mut self, seq: u32, ok: bool, text: &str) {
+        let Some((expected, referent, before)) = self.luau.format.take() else {
+            return;
+        };
+        if expected != seq {
+            return;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.referent != referent || editor.text != before {
+            return;
+        }
+        if !ok {
+            let first = text.lines().next().unwrap_or_default().to_string();
+            self.log(&trf!("Форматирование: {}", "Formatting: {}", text));
+            self.snack(&trf!(
+                "Не удалось отформатировать — в коде синтаксическая ошибка. {}",
+                "Couldn't format: the code has a syntax error. {}",
+                first.chars().take(120).collect::<String>()
+            ));
+            return;
+        }
+        if text == editor.text {
+            self.snack(tr!("Код уже отформатирован", "Already formatted"));
+            return;
+        }
+        // The caret stays on its line (as near as the new text allows).
+        let (line, _) = editor.caret_position();
+        let starts = crate::textops::line_starts(text);
+        let at = starts
+            .get(line - 1)
+            .copied()
+            .unwrap_or(text.len())
+            .min(text.len());
+        let length = editor.text.len();
+        editor.replace(0, length, text, (at, at));
+        self.after_edit();
+        self.snack(tr!("Скрипт отформатирован", "Script formatted"));
+    }
+}
+
+impl App {
+    /// Ctrl+P: the script finder.
+    pub(super) fn quick_open(&mut self) {
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        if !self.desktop {
+            self.switch_tab(crate::ui::Tab::Scripts);
+            if let Some(input) = dom::input("q") {
+                let _ = input.focus();
+            }
+            return;
+        }
+        dom::set_html("overlay", &desk_ui::quick_open(document, &self.scripts, ""));
+        self.overlay = super::Overlay::Sheet;
+        if let Some(input) = dom::input("oq") {
+            let _ = input.focus();
+        }
+    }
+
+    /// The finder's query changed.
+    pub(super) fn quick_query(&mut self) {
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        let query = dom::input("oq")
+            .map(|input| input.value())
+            .unwrap_or_default();
+        dom::set_html(
+            "olist",
+            &desk_ui::quick_list(document, &self.scripts, &query),
+        );
+    }
+
+    /// Arrow keys and Enter in the finder.
+    pub(super) fn quick_key(&mut self, name: &str) -> bool {
+        let Some(list) = dom::by_id("olist") else {
+            return false;
+        };
+        let current = list.query_selector(".qo.on").ok().flatten();
+        match name {
+            "Enter" => {
+                if let Some(button) = current {
+                    self.act("quick-go", &button);
+                }
+                true
+            }
+            "ArrowDown" | "ArrowUp" => {
+                let next = current.as_ref().and_then(|button| {
+                    if name == "ArrowDown" {
+                        button.next_element_sibling()
+                    } else {
+                        button.previous_element_sibling()
+                    }
+                });
+                if let (Some(current), Some(next)) = (current, next) {
+                    let _ = current.class_list().remove_1("on");
+                    let _ = next.class_list().add_1("on");
+                    if let Ok(next) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(next) {
+                        next.scroll_into_view_with_bool(false);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A script was picked in the finder.
+    pub(super) fn quick_go(&mut self, referent: Ref) {
+        self.close_overlay();
+        self.open_tab(referent);
+        if let Some(textarea) = dom::textarea("ta") {
+            let _ = textarea.focus();
+        }
+    }
+}

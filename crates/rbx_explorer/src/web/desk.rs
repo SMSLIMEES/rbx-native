@@ -298,6 +298,7 @@ impl App {
                         let _ = Api::shared();
                     });
                 }
+                self.luau_attach();
             }
             None => {
                 dom::set_html(
@@ -305,8 +306,10 @@ impl App {
                     &desk_ui::desk_placeholder(document, self.selected),
                 );
                 dom::set_html("tab-tools", "");
+                self.luau_attach();
             }
         }
+        self.draw_caret_status();
     }
 
     /// A tab was clicked: show its script and select it in the tree.

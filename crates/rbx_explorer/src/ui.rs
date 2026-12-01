@@ -1186,7 +1186,7 @@ pub(crate) fn code_box(popup: bool) -> String {
         ""
     };
     format!(
-        "<div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"{}\"></textarea>{popup}</div></div></div>",
+        "<div class=\"code\" id=\"code\"><div class=\"code-inner\" id=\"code-inner\"><div class=\"gutter\" id=\"gutter\"></div><div class=\"text-area\" id=\"text-area\"><div class=\"cur-line\" id=\"cur-line\"></div><div class=\"marks\" id=\"marks\"></div><div class=\"diags\" id=\"diags\"></div><pre class=\"hl\" id=\"hl\"></pre><textarea class=\"ta\" id=\"ta\" spellcheck=\"false\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"off\" wrap=\"off\" aria-label=\"{}\"></textarea><div class=\"dtip\" id=\"dtip\" hidden></div>{popup}</div></div></div>",
         tr!("Код скрипта", "Script code")
     )
 }
@@ -1233,6 +1233,12 @@ pub fn editor_screen(document: &Document, referent: Ref) -> String {
         out,
         "<div class=\"titles\" id=\"ed-titles\">{}</div>",
         editor_titles(document, referent)
+    );
+    // What the type checker found: tap for the list.
+    let _ = write!(
+        out,
+        "<button class=\"diag-chip st\" id=\"ed-diag\" data-act=\"problems\" aria-label=\"{}\" hidden></button>",
+        tr!("Проблемы", "Problems")
     );
     out.push_str(&icon_btn(
         "undo",

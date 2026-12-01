@@ -37,6 +37,16 @@ const STYLE: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/style.css"
 const GLUE: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/pkg/rbx_explorer.js");
 const WASM: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/pkg/rbx_explorer_bg.wasm");
 const FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+// Type checking and formatting (scripts/fetch-luau-tools.mjs puts these in
+// place when the page is built).
+const LUAU_PAGE: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/luau.js");
+const LUAU_GLUE: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/pkg/luau/analysis.js");
+const LUAU_WASM: &[u8] =
+    include_bytes!("../../../crates/rbx_explorer/web/pkg/luau/luau_analysis_wasm_bg.wasm");
+const LUAU_DEFS: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/pkg/luau/roblox.d.luau");
+const STYLUA_GLUE: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/pkg/luau/stylua.js");
+const STYLUA_WASM: &[u8] =
+    include_bytes!("../../../crates/rbx_explorer/web/pkg/luau/stylua_lib_bg.wasm");
 
 const TITLE: &str = "RobloxExplorer";
 const EXTENSIONS: [&str; 4] = ["rbxl", "rbxm", "rbxlx", "rbxmx"];
@@ -224,6 +234,12 @@ fn serve(doc: &Arc<Mutex<Vec<u8>>>, request: &Request<Vec<u8>>) -> Response<Cow<
         "/pkg/rbx_explorer.js" => (Cow::Borrowed(GLUE), "text/javascript; charset=utf-8"),
         "/pkg/rbx_explorer_bg.wasm" => (Cow::Borrowed(WASM), "application/wasm"),
         "/pkg/JetBrainsMono-Regular.ttf" => (Cow::Borrowed(FONT), "font/ttf"),
+        "/luau.js" => (Cow::Borrowed(LUAU_PAGE), "text/javascript; charset=utf-8"),
+        "/pkg/luau/analysis.js" => (Cow::Borrowed(LUAU_GLUE), "text/javascript; charset=utf-8"),
+        "/pkg/luau/luau_analysis_wasm_bg.wasm" => (Cow::Borrowed(LUAU_WASM), "application/wasm"),
+        "/pkg/luau/roblox.d.luau" => (Cow::Borrowed(LUAU_DEFS), "text/plain; charset=utf-8"),
+        "/pkg/luau/stylua.js" => (Cow::Borrowed(STYLUA_GLUE), "text/javascript; charset=utf-8"),
+        "/pkg/luau/stylua_lib_bg.wasm" => (Cow::Borrowed(STYLUA_WASM), "application/wasm"),
         "/doc/current" => (
             Cow::Owned(doc.lock().map(|bytes| bytes.clone()).unwrap_or_default()),
             "application/octet-stream",

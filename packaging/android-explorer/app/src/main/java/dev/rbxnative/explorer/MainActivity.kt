@@ -227,6 +227,7 @@ class MainActivity : Activity() {
         "ttf" -> "font/ttf"
         "svg" -> "image/svg+xml"
         "json" -> "application/json"
+        "luau", "txt" -> "text/plain"
         else -> "application/octet-stream"
     }
 

@@ -13,6 +13,7 @@ mod desk;
 mod dom;
 mod editing;
 mod editor;
+mod luau;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -211,6 +212,12 @@ struct App {
     gesture: desk::Gesture,
     /// A drag just ended: the click that follows is swallowed.
     just_dragged: bool,
+    /// The program's style (settings).
+    style: crate::settings::Style,
+    /// Type checking and formatting (see `luau`).
+    luau: luau::Luau,
+    /// The panel under the code on a computer, if open.
+    bottom: Option<crate::desk_ui::Bottom>,
 }
 
 thread_local! {
@@ -285,6 +292,11 @@ pub fn start() {
         props_ref: None,
         gesture: desk::Gesture::None,
         just_dragged: false,
+        style: crate::settings::Style::from_key(&dom::storage_get("style").unwrap_or_default()),
+        luau: luau::Luau::new(),
+        bottom: crate::desk_ui::Bottom::from_key(
+            &dom::storage_get("bottom").unwrap_or_else(|| "problems".to_string()),
+        ),
     };
     ui::set_desktop(app.desktop);
     // The language: the one picked in settings, else the page's guess from
@@ -304,6 +316,7 @@ pub fn start() {
     install_listeners();
     with_app(|app| {
         app.apply_theme();
+        app.apply_style();
         app.render();
     });
 }
@@ -544,7 +557,10 @@ fn install_listeners() {
     // would swallow.
     listen(&document, "mousemove", false, |event| {
         if let Some(mouse) = event.dyn_ref::<MouseEvent>() {
-            with_app(|app| app.on_mouse_move(mouse));
+            with_app(|app| {
+                app.on_mouse_move(mouse);
+                app.editor_hover(mouse);
+            });
         }
     });
     listen(&document, "mouseup", false, |event| {
@@ -618,6 +634,10 @@ fn install_listeners() {
                 .is_some_and(|(_, at, _)| Some(*at) != caret)
             {
                 app.hide_completion();
+            }
+            if app.editor.is_some() {
+                app.refresh_tip();
+                app.draw_caret_status();
             }
         });
     });
@@ -708,6 +728,8 @@ impl App {
                     theme,
                     dark: self.is_dark(),
                     look: &self.look,
+                    style: self.style,
+                    typecheck: self.luau.on,
                     host: host_is_app(),
                 });
                 self.set_screen(&html);
@@ -752,7 +774,7 @@ impl App {
 
     /// Stores the look and puts its CSS in the page.
     fn save_look(&self) {
-        let css = self.look.css();
+        let css = self.look.css_for(self.style);
         dom::storage_set("look", &self.look.serialize());
         dom::storage_set("look-css", &css);
         if let Some(style) = dom::by_id("look-css") {
@@ -805,6 +827,18 @@ impl App {
                 self.save_look();
                 self.render();
             }
+            "set-style" => {
+                self.style = crate::settings::Style::from_key(key);
+                dom::storage_set("style", self.style.key());
+                self.apply_style();
+                self.save_look();
+                self.render();
+            }
+            "set-typecheck" => {
+                let on = !self.luau.on;
+                self.set_typecheck(on);
+                self.render();
+            }
             _ => return false,
         }
         true
@@ -850,6 +884,13 @@ impl App {
             Theme::System => s::CONTRAST,
             Theme::Light => s::LIGHT_MODE,
             Theme::Dark => s::DARK_MODE,
+        }
+    }
+
+    /// Puts the program's style on the page (`html[data-style]`).
+    fn apply_style(&self) {
+        if let Some(root) = dom::document().document_element() {
+            let _ = root.set_attribute("data-style", self.style.key());
         }
     }
 
@@ -899,6 +940,7 @@ impl App {
                 self.explorer = Explorer::new(document.dom());
                 self.scripts = all_scripts(document.dom());
                 self.document = Some(document);
+                self.luau_new_document();
                 self.writable = writable;
                 self.tab = Tab::Tree;
                 self.script_query.clear();
@@ -1172,7 +1214,7 @@ impl App {
             Tab::Scripts => self.script_query.clone(),
         };
         let html = if self.desktop {
-            crate::desk_ui::desk_screen(document, self.tab, &query, self.scripts.len())
+            crate::desk_ui::desk_screen(document, self.tab, &query, self.scripts.len(), self.bottom)
         } else {
             ui::document_screen(document, self.tab, &query, self.scripts.len())
         };
@@ -1198,6 +1240,9 @@ impl App {
         }
         if self.desktop {
             self.draw_desk_panes();
+            self.draw_bottom();
+            self.draw_luau_status();
+            self.draw_caret_status();
         }
     }
 
@@ -1467,6 +1512,7 @@ impl App {
         editor.mount(self.font_size);
         self.completion = None;
         self.update_editor_buttons();
+        self.luau_attach();
         if self.complete_on {
             // Read the API dump now, while the user reads the script,
             // rather than on the first key press.
@@ -1514,6 +1560,7 @@ impl App {
         let edited = document.is_edited(editor.referent);
         dom::set_hidden("ed-dirty", !edited);
         self.update_editor_buttons();
+        self.luau_after_edit();
         if self.desktop && edited != was_edited {
             // The tree's "edited" mark and the title's dot.
             self.refresh_dirty();
@@ -2030,7 +2077,7 @@ impl App {
                 self.cycle_theme();
             }
             "settings" | "settings-back" | "set-lang" | "set-theme" | "set-accent"
-            | "set-syntax" | "set-reset" => {
+            | "set-syntax" | "set-reset" | "set-style" | "set-typecheck" => {
                 let key = element.get_attribute("data-key").unwrap_or_default();
                 self.settings_act(act, &key);
             }
@@ -2227,6 +2274,21 @@ impl App {
                 }
             }
             "find-close" => self.close_find(),
+            "format" => {
+                self.close_overlay();
+                self.format_script();
+            }
+            "problems" => self.show_problems_sheet(),
+            "problem-go" => self.go_to_problem(element),
+            "bottom-problems" => self.toggle_bottom(Some(crate::desk_ui::Bottom::Problems)),
+            "bottom-output" => self.toggle_bottom(Some(crate::desk_ui::Bottom::Output)),
+            "bottom-close" => self.toggle_bottom(None),
+            "quick-open" => self.quick_open(),
+            "quick-go" => {
+                if let Some(referent) = referent {
+                    self.quick_go(referent);
+                }
+            }
             "find-next" | "find-prev" => {
                 if let Some(editor) = self.editor.as_mut() {
                     editor.find_step(act == "find-next");
@@ -2312,6 +2374,8 @@ impl App {
                     Some(("goto", s::FORMAT_LIST_NUMBERED, tr!("Перейти к строке…", "Go to line…"), "")),
                     Some(("select-lines", s::SELECT_ALL, tr!("Выделить строки…", "Select lines…"), "")),
                     Some(("copy-all", s::CONTENT_COPY, tr!("Копировать весь скрипт", "Copy the whole script"), "")),
+                    Some(("format", s::FORMAT_ALIGN, tr!("Форматировать", "Format"), "Shift+Alt+F")),
+                    Some(("problems", s::ERROR, tr!("Проблемы", "Problems"), "")),
                     None,
                     Some(("font-up", s::TEXT_INCREASE, tr!("Крупнее", "Larger"), &size_label)),
                     Some(("font-down", s::TEXT_DECREASE, tr!("Мельче", "Smaller"), "")),
@@ -2452,6 +2516,7 @@ impl App {
                     self.refresh_completion();
                 }
             }
+            "oq" => self.quick_query(),
             "iq" => {
                 let value = dom::input("iq")
                     .map(|input| input.value())
@@ -2544,10 +2609,24 @@ impl App {
             self.save(AfterSave::Nothing);
             return true;
         }
+        // Formatting, as in VS Code.
+        if key.shift_key() && key.alt_key() && key.code() == "KeyF" && self.editor.is_some() {
+            self.format_script();
+            return true;
+        }
+        if ctrl
+            && matches!(key.code().as_str(), "KeyP")
+            && self.document.is_some()
+            && self.screen == Screen::Doc
+            && self.overlay == Overlay::None
+        {
+            self.quick_open();
+            return true;
+        }
         // Undo and redo of object edits, outside text fields.
         let in_field = matches!(
             id,
-            "q" | "iq" | "mq" | "tx" | "pn" | "pc" | "ta" | "fq" | "fr" | "rq" | "rn"
+            "q" | "iq" | "mq" | "oq" | "tx" | "pn" | "pc" | "ta" | "fq" | "fr" | "rq" | "rn"
         ) || id.starts_with("pf")
             || id.starts_with("set-");
         if ctrl && self.screen == Screen::Doc && !in_field {
@@ -2587,6 +2666,9 @@ impl App {
                     return true;
                 }
             }
+        }
+        if id == "oq" && self.quick_key(&name) {
+            return true;
         }
         if name == "Enter" && id == "mq" {
             let first = dom::by_id("mlist").and_then(|list| {

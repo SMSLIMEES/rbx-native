@@ -13,6 +13,7 @@ use crate::textops::{
     byte_of, find_all, indent_after, indent_of, line_of, line_starts, line_text, max_columns,
     outdented, replace_all, utf16_of, visual_width,
 };
+use crate::typecheck::{changed_lines, shift, Diag};
 use crate::ui;
 
 /// Space above the first line and left of every line, as `.ta` pads it.
@@ -50,6 +51,9 @@ pub struct Editor {
     /// Where a selection marked with the key bar starts (bytes), until its
     /// end is marked too.
     pub anchor: Option<usize>,
+    /// What the type checker found, kept in step with edits until the
+    /// next check (see [`crate::typecheck::shift`]).
+    pub diags: Vec<Diag>,
 }
 
 impl Editor {
@@ -72,6 +76,7 @@ impl Editor {
             matches: Vec::new(),
             current: None,
             anchor: None,
+            diags: Vec::new(),
         };
         editor.reindex();
         editor
@@ -217,7 +222,162 @@ impl Editor {
         dom::set_html("hl", &code);
         dom::set_style_id("hl", "top", &format!("{offset}px"));
         self.draw_marks();
+        self.draw_diags();
         self.draw_caret_line();
+    }
+
+    /// The type checker's findings, and redraws them.
+    pub fn set_diags(&mut self, diags: Vec<Diag>) {
+        self.diags = diags;
+        self.draw_diags();
+    }
+
+    /// Diagnostics follow an edit from the current text to `new`.
+    fn shift_diags(&mut self, new: &str) {
+        if self.diags.is_empty() {
+            return;
+        }
+        let (first, last, delta) = changed_lines(&self.text, new);
+        shift(&mut self.diags, first, last, delta);
+    }
+
+    /// A diagnostic's bytes in line `line`'s text: start and end.
+    fn diag_span(&self, diag: &Diag) -> (usize, usize) {
+        let body = line_text(&self.text, &self.starts, diag.line);
+        let from = byte_of(body, diag.col).min(body.len());
+        let to = if diag.end_line == diag.line {
+            byte_of(body, diag.end_col).min(body.len())
+        } else {
+            body.len()
+        };
+        (from, to.max(from))
+    }
+
+    /// Wavy underlines under what the checker found, the line tinted and
+    /// the first message at its end (as Error Lens does).
+    fn draw_diags(&self) {
+        let (first, last) = self.drawn;
+        let mut html = String::new();
+        if first != usize::MAX {
+            let mut line_done = usize::MAX;
+            for (index, diag) in self.diags.iter().enumerate() {
+                if diag.line < first || diag.line >= last || diag.line >= self.starts.len() {
+                    continue;
+                }
+                let body = line_text(&self.text, &self.starts, diag.line);
+                let (from, to) = self.diag_span(diag);
+                let col = visual_width(&body[..from], 0);
+                let width = visual_width(&body[from..to], col).max(1);
+                let class = if diag.error { "e" } else { "w" };
+                let top = PAD_TOP + diag.line as f64 * self.line_height;
+                html.push_str(&format!(
+                    "<div class=\"dg {class}\" style=\"left:{}px;top:{top}px;width:{}px\"></div>",
+                    PAD_LEFT + col as f64 * self.char_width,
+                    width as f64 * self.char_width
+                ));
+                if diag.line != line_done {
+                    line_done = diag.line;
+                    let more = self.diags[index + 1..]
+                        .iter()
+                        .take_while(|d| d.line == diag.line)
+                        .count();
+                    let end = visual_width(body, 0);
+                    let message = diag
+                        .message
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    html.push_str(&format!(
+                        "<div class=\"dl {class}\" style=\"top:{top}px\"></div><div class=\"dm {class}\" style=\"left:{}px;top:{top}px\">{}{}</div>",
+                        PAD_LEFT + (end + 3) as f64 * self.char_width,
+                        ui::esc(&message),
+                        if more > 0 {
+                            format!(" <span class=\"dmore\">+{more}</span>")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+            }
+        }
+        dom::set_html("diags", &html);
+    }
+
+    /// The diagnostic under byte `offset`, with where to show its note
+    /// (left of its start, bottom of its line, in `#text-area` pixels).
+    pub fn diag_at(&self, offset: usize) -> Option<(&Diag, f64, f64)> {
+        let line = line_of(&self.starts, offset.min(self.text.len()));
+        let column = offset - self.starts[line];
+        self.diags
+            .iter()
+            .filter(|diag| diag.line == line)
+            .find(|diag| {
+                let (from, to) = self.diag_span(diag);
+                column >= from && column <= to.max(from + 1)
+            })
+            .map(|diag| self.diag_place(diag))
+    }
+
+    /// The diagnostic under a point of `#text-area` (the mouse).
+    pub fn diag_at_point(&self, x: f64, y: f64) -> Option<(&Diag, f64, f64)> {
+        if self.diags.is_empty() || y < PAD_TOP {
+            return None;
+        }
+        let line = ((y - PAD_TOP) / self.line_height).floor() as usize;
+        if line >= self.starts.len() {
+            return None;
+        }
+        let body = line_text(&self.text, &self.starts, line);
+        let column = ((x - PAD_LEFT) / self.char_width).floor();
+        if column < 0.0 {
+            return None;
+        }
+        let column = column as usize;
+        self.diags
+            .iter()
+            .filter(|diag| diag.line == line)
+            .find(|diag| {
+                let (from, to) = self.diag_span(diag);
+                let start = visual_width(&body[..from], 0);
+                let end = start + visual_width(&body[from..to], start).max(1);
+                column >= start && column < end
+            })
+            .map(|diag| self.diag_place(diag))
+    }
+
+    fn diag_place<'a>(&self, diag: &'a Diag) -> (&'a Diag, f64, f64) {
+        let body = line_text(&self.text, &self.starts, diag.line);
+        let (from, _) = self.diag_span(diag);
+        let col = visual_width(&body[..from], 0);
+        (
+            diag,
+            PAD_LEFT + col as f64 * self.char_width,
+            PAD_TOP + (diag.line + 1) as f64 * self.line_height,
+        )
+    }
+
+    /// Byte offset of line `line` (0-based), UTF-16 column `col`.
+    pub fn offset_at(&self, line: usize, col: usize) -> usize {
+        let line = line.min(self.starts.len() - 1);
+        let body = line_text(&self.text, &self.starts, line);
+        self.starts[line] + byte_of(body, col).min(body.len())
+    }
+
+    /// Puts the caret at byte `offset` and scrolls it into view.
+    pub fn go_to_offset(&mut self, offset: usize) {
+        let line = line_of(&self.starts, offset.min(self.text.len()));
+        self.go_to_line(line + 1);
+        self.select(offset, offset);
+        self.draw(false);
+    }
+
+    /// The caret's line and column (1-based; the column counts a tab as
+    /// one, as Studio does).
+    pub fn caret_position(&self) -> (usize, usize) {
+        let at = self.selection.1.min(self.text.len());
+        let line = line_of(&self.starts, at);
+        let column = self.text[self.starts[line]..at].chars().count();
+        (line + 1, column + 1)
     }
 
     fn draw_caret_line(&self) {
@@ -314,6 +474,7 @@ impl Editor {
             return false;
         };
         self.history.record(edit, dom::now_ms());
+        self.shift_diags(&new);
         self.text = new;
         self.selection = after;
         self.changed();
@@ -336,6 +497,7 @@ impl Editor {
     }
 
     fn set_text(&mut self, text: String, selection: (usize, usize)) {
+        self.shift_diags(&text);
         self.text = text;
         if let Some(textarea) = dom::textarea("ta") {
             textarea.set_value(&self.text);

@@ -203,6 +203,50 @@ pub fn line_count(text: &str) -> usize {
     text.bytes().filter(|byte| *byte == b'\n').count() + 1
 }
 
+/// The function line `line` (0-based) is in: the nearest named
+/// `function name(` above it that is indented less, or the line itself.
+pub fn enclosing_function(text: &str, starts: &[usize], line: usize) -> Option<String> {
+    let width = |body: &str| visual_width(indent_of(body), 0);
+    let name_of = |body: &str| -> Option<String> {
+        let trimmed = body.trim_start();
+        let rest = trimmed
+            .strip_prefix("local function ")
+            .or_else(|| trimmed.strip_prefix("function "))?;
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+            .collect();
+        (!name.is_empty()).then_some(name)
+    };
+    let line = line.min(starts.len().checked_sub(1)?);
+    let here = line_text(text, starts, line);
+    if let Some(name) = name_of(here) {
+        return Some(name);
+    }
+    let mut limit = if here.trim().is_empty() {
+        usize::MAX
+    } else {
+        width(here)
+    };
+    for index in (0..line).rev() {
+        let body = line_text(text, starts, index);
+        if body.trim().is_empty() {
+            continue;
+        }
+        let indent = width(body);
+        if indent < limit {
+            if let Some(name) = name_of(body) {
+                return Some(name);
+            }
+            limit = indent;
+            if limit == 0 {
+                return None;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +303,20 @@ mod tests {
         assert_eq!(outdented("\t\t"), "\t");
         assert_eq!(outdented("      "), "  ");
         assert_eq!(outdented(""), "");
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_enclosing_function() {
+        let text = "local function a()\n\tlocal x = 1\n\tif x then\n\t\tprint(x)\n\tend\nend\nfunction M.b(self)\n\treturn 1\nend\nprint(2)";
+        let starts = line_starts(text);
+        assert_eq!(enclosing_function(text, &starts, 3).as_deref(), Some("a"));
+        assert_eq!(enclosing_function(text, &starts, 0).as_deref(), Some("a"));
+        assert_eq!(enclosing_function(text, &starts, 7).as_deref(), Some("M.b"));
+        assert_eq!(enclosing_function(text, &starts, 9), None);
     }
 }

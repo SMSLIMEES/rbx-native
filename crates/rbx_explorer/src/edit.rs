@@ -103,6 +103,7 @@ impl Document {
             self.saved_at = None;
         }
         let structural = op.is_structural();
+        self.revision += 1;
         self.undo.push(op);
         if structural {
             self.recount();
@@ -140,6 +141,7 @@ impl Document {
     /// Steps back; returns the instance the step was about, to show it.
     pub fn undo(&mut self) -> Option<Option<Ref>> {
         let op = self.undo.pop()?;
+        self.revision += 1;
         let focus = self.apply(&op, false);
         if op.is_structural() {
             self.recount();
@@ -151,6 +153,7 @@ impl Document {
 
     pub fn redo(&mut self) -> Option<Option<Ref>> {
         let op = self.redo.pop()?;
+        self.revision += 1;
         let focus = self.apply(&op, true);
         if op.is_structural() {
             self.recount();

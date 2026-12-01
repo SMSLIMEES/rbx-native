@@ -96,6 +96,9 @@ pub struct Document {
     pub(crate) saved_at: Option<usize>,
     /// Deleted subtrees, kept for undo.
     pub(crate) trash: WeakDom,
+    /// Grows with every change to instances (not scripts' text): what the
+    /// type checker's picture of the place is keyed on.
+    pub(crate) revision: u64,
 }
 
 impl Document {
@@ -131,7 +134,13 @@ impl Document {
             redo: Vec::new(),
             saved_at: Some(0),
             trash: WeakDom::new(),
+            revision: 0,
         })
+    }
+
+    /// See [`Document::revision`]'s field.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn dom(&self) -> &WeakDom {

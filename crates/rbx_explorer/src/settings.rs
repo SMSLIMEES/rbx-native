@@ -35,6 +35,77 @@ pub const TOKENS: [(&str, &str, &str, &str); 11] = [
     ("code-bg", "bg", "Фон редактора", "Editor background"),
 ];
 
+/// The program's style: the whole interface's shapes, density and
+/// colours. Stored on its own (`style`), so the page can put it on
+/// `<html data-style>` before its first paint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// Material 3 (Material You), the phone app's own.
+    Material,
+    /// Microsoft Fluent, as Windows 11 apps look.
+    Fluent,
+    /// Roblox Studio's panels and script editor.
+    Studio,
+    /// A dark code editor: activity bar, problems and output panel,
+    /// status bar.
+    Ide,
+}
+
+impl Style {
+    pub const ALL: [Style; 4] = [Style::Material, Style::Fluent, Style::Studio, Style::Ide];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Style::Material => "material",
+            Style::Fluent => "fluent",
+            Style::Studio => "studio",
+            Style::Ide => "ide",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Style {
+        Style::ALL
+            .into_iter()
+            .find(|style| style.key() == key)
+            .unwrap_or(Style::Material)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Style::Material => "Material You",
+            Style::Fluent => "Fluent",
+            Style::Studio => "Roblox Studio",
+            Style::Ide => tr!("Редактор кода", "Code editor"),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Style::Material => tr!(
+                "Скруглённый Material 3 от Google, цвет на выбор",
+                "Google's rounded Material 3, in a colour you pick"
+            ),
+            Style::Fluent => tr!(
+                "Как приложения Windows 11 от Microsoft",
+                "Like Microsoft's Windows 11 apps"
+            ),
+            Style::Studio => tr!(
+                "Панели и редактор скриптов Roblox Studio",
+                "Roblox Studio's panels and script editor"
+            ),
+            Style::Ide => tr!(
+                "Тёмная IDE: панель действий, проблемы, строка состояния",
+                "A dark IDE: activity bar, problems, status bar"
+            ),
+        }
+    }
+
+    /// Whether the interface colour (and the palette made from it) applies.
+    pub fn takes_accent(self) -> bool {
+        self == Style::Material
+    }
+}
+
 /// Ready-made editor colour sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Syntax {
@@ -212,17 +283,25 @@ impl Look {
 
     /// CSS overriding `style.css`'s colours; empty for the default look.
     pub fn css(&self) -> String {
-        if self.is_default() {
+        self.css_for(Style::Material)
+    }
+
+    /// [`Look::css`] under `style`: only Material takes the interface
+    /// colour; the editor colours apply to every style. The selectors
+    /// outweigh the styles' own (`:root[data-style=…]`).
+    pub fn css_for(&self, style: Style) -> String {
+        let accent = self.accent.filter(|_| style.takes_accent());
+        if self.syntax == Syntax::Theme && self.overrides.is_empty() && accent.is_none() {
             return String::new();
         }
         let mut out = String::new();
         for dark in [false, true] {
             out.push_str(if dark {
-                ":root[data-theme=\"dark\"]{"
+                ":root:root:root[data-theme=\"dark\"]{"
             } else {
-                ":root{"
+                ":root:root:root{"
             });
-            if let Some(seed) = self.accent {
+            if let Some(seed) = accent {
                 let palette = Palette::new(seed, dark);
                 for (name, value) in palette.roles() {
                     let _ = write!(out, "--{name}:{value};");
@@ -480,6 +559,9 @@ pub struct Prefs<'a> {
     pub theme: &'a str,
     pub dark: bool,
     pub look: &'a Look,
+    pub style: Style,
+    /// Whether scripts are type checked as they are edited.
+    pub typecheck: bool,
     /// Whether the page runs in a host app that can follow the language
     /// (its own dialogs and messages).
     pub host: bool,
@@ -544,6 +626,28 @@ pub fn screen(prefs: &Prefs) -> String {
     }
     out.push_str("</div>");
 
+    // The program's style.
+    let _ = write!(
+        out,
+        "<div class=\"section-title\">{}{}</div><div class=\"styles\">",
+        icon(s::STYLE),
+        tr!("Стиль программы", "Program style")
+    );
+    for style in Style::ALL {
+        let on = prefs.style == style;
+        let _ = write!(
+            out,
+            "<button class=\"style-card st{}\" data-act=\"set-style\" data-key=\"{}\"><span class=\"pv pv-{}\"><i class=\"pv-bar\"></i><i class=\"pv-side\"></i><i class=\"pv-code\"><b></b><b></b><b></b></i></span><span class=\"sc-t\">{}{}</span><span class=\"sc-d\">{}</span></button>",
+            if on { " on" } else { "" },
+            style.key(),
+            style.key(),
+            if on { icon(s::CHECK) } else { String::new() },
+            style.label(),
+            style.description()
+        );
+    }
+    out.push_str("</div>");
+
     // Interface colour.
     let look = prefs.look;
     let _ = write!(
@@ -582,10 +686,17 @@ pub fn screen(prefs: &Prefs) -> String {
         if custom.is_some() { " on" } else { "" },
         icon(s::COLORS),
         custom.unwrap_or("#335fff"),
-        tr!(
-            "Из одного цвета строится вся палитра Material You — для светлой и тёмной темы.",
-            "One colour builds the whole Material You palette, for light and dark."
-        ),
+        if prefs.style.takes_accent() {
+            tr!(
+                "Из одного цвета строится вся палитра Material You — для светлой и тёмной темы.",
+                "One colour builds the whole Material You palette, for light and dark."
+            )
+        } else {
+            tr!(
+                "Цвет интерфейса меняет стиль Material You; у этого стиля свои цвета.",
+                "The interface colour is for the Material You style; this style has its own colours."
+            )
+        },
         t = tr!("Свой цвет", "Custom colour"),
     );
 
@@ -633,6 +744,21 @@ pub fn screen(prefs: &Prefs) -> String {
         )
     );
 
+    // Script checking.
+    let _ = write!(
+        out,
+        "<div class=\"section-title\">{}{}</div><div class=\"list card\"><button class=\"li st opt\" data-act=\"set-typecheck\"><span class=\"txt\"><div class=\"head\">{}</div><div class=\"sup\">{}</div></span><span class=\"switch{}\" role=\"switch\" aria-checked=\"{}\"></span></button></div>",
+        icon(s::DATA_CHECK),
+        tr!("Проверка кода", "Code checking"),
+        tr!("Проверка типов Luau", "Luau type checking"),
+        tr!(
+            "Ошибки подчёркиваются прямо в коде, как в Studio. Полная проверка — со строкой --!strict в начале скрипта. Занимает около 200 МБ памяти.",
+            "Errors are underlined in the code, as in Studio. Add --!strict at the top of a script for the full check. Takes about 200 MB of memory."
+        ),
+        if prefs.typecheck { " on" } else { "" },
+        prefs.typecheck
+    );
+
     let _ = write!(
         out,
         "<div class=\"actions-row\"><button class=\"btn outlined has-icon st\" data-act=\"set-reset\"{}>{}{}</button></div>",
@@ -678,6 +804,28 @@ mod tests {
     }
 
     #[test]
+    fn only_the_material_style_takes_the_accent() {
+        let look = Look {
+            accent: Some([0x33, 0x5f, 0xff]),
+            syntax: Syntax::Theme,
+            overrides: Vec::new(),
+        };
+        assert!(look.css_for(Style::Material).contains("--primary:"));
+        assert_eq!(look.css_for(Style::Ide), "");
+        let mono = Look {
+            syntax: Syntax::Monokai,
+            ..look
+        };
+        let css = mono.css_for(Style::Fluent);
+        assert!(css.starts_with(":root:root:root{"));
+        assert!(!css.contains("--primary:"));
+        for style in Style::ALL {
+            assert_eq!(Style::from_key(style.key()), style);
+        }
+        assert_eq!(Style::from_key("junk"), Style::Material);
+    }
+
+    #[test]
     fn colour_space_round_trip() {
         for rgb in [
             [51, 95, 255],
@@ -715,6 +863,13 @@ mod tests {
         };
         let css = look.css();
         assert!(css.contains("--syn-keyword:#0000ff;"));
+        // Styles other than Material keep their own palette.
+        let accented = Look {
+            accent: Some([0x33, 0x5f, 0xff]),
+            ..Look::default()
+        };
+        assert!(accented.css_for(Style::Material).contains("--primary:"));
+        assert_eq!(accented.css_for(Style::Fluent), "");
         assert!(css.contains("--syn-keyword:#f86d7c;"));
         assert!(!css.contains("--primary:"));
     }
@@ -730,8 +885,12 @@ mod tests {
             theme: "dark",
             dark: true,
             look: &look,
+            style: Style::Ide,
+            typecheck: true,
             host: true,
         });
+        assert!(html.contains("class=\"style-card st on\" data-act=\"set-style\" data-key=\"ide\""));
+        assert!(html.contains("class=\"switch on\""));
         assert!(html.contains("data-act=\"set-lang\" data-key=\"ru\""));
         assert!(html.contains("class=\"seg-btn st on\" data-act=\"set-theme\" data-key=\"dark\""));
         assert!(

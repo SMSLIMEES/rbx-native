@@ -24,6 +24,7 @@ pub mod props;
 pub mod save_ui;
 pub mod settings;
 pub mod textops;
+pub mod typecheck;
 pub mod ui;
 
 #[cfg(target_arch = "wasm32")]

@@ -127,6 +127,14 @@ ICONS = [
     ("FORMAT_SIZE", "format_size"),
     ("DRAG_INDICATOR", "drag_indicator"),
     ("CATEGORY", "category"),
+    # The IDE parts: problems, output, formatting, styles.
+    ("WARNING", "warning"),
+    ("TERMINAL", "terminal"),
+    ("FORMAT_ALIGN", "format_align_left"),
+    ("DATA_CHECK", "data_check"),
+    ("DOCK_BOTTOM", "dock_to_bottom"),
+    ("STYLE", "style"),
+    ("SPACE_DASHBOARD", "space_dashboard"),
     # Classes in the Explorer (filled reads better at 20 px).
     ("C_PUBLIC", "public-fill"),
     ("C_GROUP", "group-fill"),
