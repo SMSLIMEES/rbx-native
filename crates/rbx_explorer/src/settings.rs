@@ -642,6 +642,9 @@ pub struct Prefs<'a> {
     /// Whether the page runs in a host app that can follow the language
     /// (its own dialogs and messages).
     pub host: bool,
+    /// More sections from the host's features (GitHub on Windows), as
+    /// HTML; empty for none.
+    pub extra: &'a str,
 }
 
 const SAMPLE: &str = "-- Greets every player\nlocal Players = game:GetService(\"Players\")\n\nlocal function greet(player: Player)\n\tprint(`Hello, {player.Name}!`, 42, true)\nend\n\nPlayers.PlayerAdded:Connect(greet)\nself.count += 1";
@@ -839,6 +842,7 @@ pub fn screen(prefs: &Prefs) -> String {
         if prefs.typecheck { " on" } else { "" },
         prefs.typecheck
     );
+    out.push_str(prefs.extra);
 
     let _ = write!(
         out,
@@ -1082,6 +1086,7 @@ mod tests {
             style: Style::Ide,
             typecheck: true,
             host: true,
+            extra: "",
         });
         assert!(html.contains("class=\"style-card st on\" data-act=\"set-style\" data-key=\"ide\""));
         assert!(html.contains("class=\"switch on\""));

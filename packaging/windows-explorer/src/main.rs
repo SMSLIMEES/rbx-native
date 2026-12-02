@@ -12,25 +12,44 @@
 //! - `saveBegin`/`saveChunk`/`saveCommit`: the file the page built, written
 //!   back where it came from or through the Save dialog (`rbxSaved`);
 //! - `recents`: kept in `%APPDATA%\RobloxExplorer\recents.json`;
-//! - `setBars`: the title bar follows the light/dark theme.
+//! - `setBars`: the title bar follows the light/dark theme;
+//! - `cloud*`: the Roblox accounts, as on Android ([`cloud`], [`roblox`]):
+//!   API keys, or a sign-in on roblox.com in a second window whose
+//!   `.ROBLOSECURITY` cookie is kept (DPAPI-sealed, [`vault`]);
+//! - `git`: GitHub projects ([`scm`], [`project`]): a place as a folder
+//!   with its scripts as Rojo files, a GitHub repository, commits, pulls,
+//!   `rojo serve` and `wally install` ([`tools`] fetches the tools).
 //!
-//! Signing in to Roblox (the Android app's `cloud*` calls) is not in this
-//! version: the page shows the cloud card as unavailable.
+//! Network calls and tools run on their own threads; what they bring back
+//! reaches the window as a [`UserEvent::Run`] job.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cloud;
+mod github;
+mod lang;
+mod net;
+mod proc;
+mod project;
+mod roblox;
+mod scm;
+mod tools;
+mod vault;
+
 use std::borrow::Cow;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Theme, Window, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Request, Response, StatusCode};
-use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
+use wry::{DragDropEvent, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 const INDEX: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/index.html");
 const STYLE: &[u8] = include_bytes!("../../../crates/rbx_explorer/web/style.css");
@@ -91,18 +110,111 @@ const BRIDGE: &str = r#"
     exit: () => {},
     ready: () => send("ready"),
     openUrl: (url) => send("openUrl", String(url)),
-    // No Roblox sign-in on Windows yet: "unavailable" for the page.
-    cloudState: () => "{}",
-    cloudConnect() {}, cloudDisconnect() {}, cloudRefresh() {}, cloudAddPlace() {},
-    cloudOpen() {}, cloudUpload() {}, cloudLogin() {}, cloudConnectCookie() {},
-    cloudSwitch() {}, cloudGroup() {}, cloudAttachKey() {}, cloudDetachKey() {},
+    // The Roblox accounts (the host keeps the state current in
+    // `__rbxCloud`; the page reads it synchronously).
+    cloudState: () => window.__rbxCloud || "{}",
+    cloudConnect: (key) => send("cloudConnect", String(key)),
+    cloudDisconnect: () => send("cloudDisconnect"),
+    cloudRefresh: () => send("cloudRefresh"),
+    cloudAddPlace: (place) => send("cloudAddPlace", String(place)),
+    cloudOpen: (universe, place, name) => send("cloudOpen", String(universe), String(place), String(name)),
+    cloudUpload: (universe, place, xml, publish) =>
+      send("cloudUpload", String(universe), String(place), !!xml, !!publish, "", ""),
+    cloudUploadNotes: (universe, place, xml, publish, title, notes) =>
+      send("cloudUpload", String(universe), String(place), !!xml, !!publish, String(title || ""), String(notes || "")),
+    cloudLogin: () => send("cloudLogin"),
+    cloudConnectCookie: (cookie) => send("cloudConnectCookie", String(cookie)),
+    cloudSwitch: (id) => send("cloudSwitch", String(id)),
+    cloudGroup: (id) => send("cloudGroup", String(id)),
+    cloudAttachKey: (key) => send("cloudAttachKey", String(key)),
+    cloudDetachKey: () => send("cloudDetachKey"),
+    // GitHub projects (`__rbxGit` is their state).
+    gitState: () => window.__rbxGit || "{}",
+    gitCall: (cmd, arg) => send("git", String(cmd), String(arg ?? "")),
   };
+  window.__rbxCloud = __CLOUD__;
+  window.__rbxGit = __GIT__;
 })();
 "#;
+
+/// Work finished on another thread, to apply on the window's.
+type Job = Box<dyn FnOnce(&mut Host) + Send>;
 
 enum UserEvent {
     Ipc(String),
     Drop(PathBuf),
+    Run(Job),
+    /// The Roblox sign-in window loaded a page: signed in yet?
+    LoginLoaded,
+}
+
+/// The roblox.com sign-in window.
+struct Login {
+    // Dropped in this order: the page before its context and window.
+    webview: WebView,
+    _context: WebContext,
+    window: Window,
+}
+
+/// GitHub and the open project.
+struct Scm {
+    github: Option<github::Account>,
+    github_file: Option<PathBuf>,
+    /// What a running step is doing (empty: idle).
+    busy: String,
+    error: String,
+    project: Option<project::Project>,
+    /// The project a place opened from Roblox is connected to.
+    linked: Option<Value>,
+    repos: Option<Vec<Value>>,
+    root: PathBuf,
+    /// Whether Git Credential Manager is there (browser sign-in), once known.
+    gcm: Option<bool>,
+    serve: Option<Child>,
+    port: u16,
+    cancel: tools::Cancel,
+    /// `projects.json`: the projects opened here.
+    index: Option<PathBuf>,
+}
+
+impl Scm {
+    /// The projects opened here whose folders are still there.
+    fn recent_projects(&self) -> Vec<Value> {
+        let Some(file) = &self.index else {
+            return Vec::new();
+        };
+        project::load_index(file)
+            .into_iter()
+            .filter(|p| {
+                p.get("dir")
+                    .and_then(Value::as_str)
+                    .is_some_and(|dir| Path::new(dir).is_dir())
+            })
+            .take(8)
+            .collect()
+    }
+
+    fn json(&self) -> String {
+        let project = self.project.as_ref().map(|p| {
+            let mut value = p.to_json();
+            value["serving"] = json!(self.serve.is_some());
+            value["port"] = json!(self.port);
+            value
+        });
+        json!({
+            "available": true,
+            "busy": self.busy,
+            "error": self.error,
+            "github": self.github.as_ref().map(|a| json!({ "login": a.login, "name": a.name, "source": a.source })),
+            "gcm": self.gcm,
+            "root": self.root.display().to_string(),
+            "project": project,
+            "linked": self.linked,
+            "repos": self.repos,
+            "projects": self.recent_projects(),
+        })
+        .to_string()
+    }
 }
 
 struct Host {
@@ -122,6 +234,14 @@ struct Host {
     english: bool,
     /// The window is minimised, and WebView2 was told the page is hidden.
     hidden: bool,
+    proxy: EventLoopProxy<UserEvent>,
+    config: Option<PathBuf>,
+    tools_dir: PathBuf,
+    cloud: cloud::Cloud,
+    login: Option<Login>,
+    /// The Roblox place the open document came from.
+    cloud_place: Option<(String, String)>,
+    scm: Scm,
 }
 
 fn main() {
@@ -149,6 +269,36 @@ fn main() {
         .unwrap_or_default()
         .to_ascii_lowercase()
         .starts_with("ru");
+    lang::set_english(english);
+    let github_file = github::account_file(config.as_ref());
+    let root = config
+        .as_ref()
+        .and_then(|dir| std::fs::read_to_string(dir.join("projects-root.txt")).ok())
+        .map(|text| PathBuf::from(text.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(scm::default_root);
+    let scm = Scm {
+        github: github_file.as_deref().and_then(github::Account::load),
+        github_file,
+        busy: String::new(),
+        error: String::new(),
+        project: None,
+        linked: None,
+        repos: None,
+        root,
+        gcm: None,
+        serve: None,
+        port: 34872,
+        cancel: Arc::new(Mutex::new(None)),
+        index: config.as_ref().map(|dir| dir.join("projects.json")),
+    };
+    let cloud = cloud::Cloud {
+        accounts: cloud::Accounts::load(config.as_ref()),
+        ..cloud::Cloud::default()
+    };
+    let tools_dir = local_data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("tools");
     let mut host = Host {
         window,
         webview: None,
@@ -160,14 +310,25 @@ fn main() {
         startup: std::env::args_os().nth(1).map(PathBuf::from),
         english,
         hidden: false,
+        proxy: proxy.clone(),
+        config: config.clone(),
+        tools_dir,
+        cloud,
+        login: None,
+        cloud_place: None,
+        scm,
     };
 
     // WebView2 keeps the page's storage (settings, theme) here.
     let mut context = WebContext::new(local_data_dir().map(|dir| dir.join("WebView2")));
-    let bridge = BRIDGE.replace(
-        "__RECENTS__",
-        &serde_json::to_string(&recents_json(&host.recents)).unwrap_or_else(|_| "\"[]\"".into()),
-    );
+    let bridge = BRIDGE
+        .replace(
+            "__RECENTS__",
+            &serde_json::to_string(&recents_json(&host.recents))
+                .unwrap_or_else(|_| "\"[]\"".into()),
+        )
+        .replace("__CLOUD__", &quote(&host.cloud.state_json()))
+        .replace("__GIT__", &quote(&host.scm.json()));
     let doc = host.doc.clone();
     let ipc_proxy = proxy.clone();
     let drop_proxy: EventLoopProxy<UserEvent> = proxy;
@@ -206,15 +367,36 @@ fn main() {
         .expect("could not start WebView2");
     host.webview = Some(webview);
 
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+    host.check_tools();
+
+    event_loop.run(move |event, target, control_flow| {
+        // While the sign-in window is open, look for the session every
+        // second too (not every sign-in step loads a new page).
+        *control_flow = if host.login.is_some() {
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1))
+        } else {
+            ControlFlow::Wait
+        };
         // Keep the context alive as long as the webview.
         let _keep = &context;
         match event {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => host.login_check(),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
+                window_id,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => {
+                if host
+                    .login
+                    .as_ref()
+                    .is_some_and(|l| l.window.id() == window_id)
+                {
+                    host.login = None;
+                } else {
+                    host.stop_serve();
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
             // Minimised: WebView2 hides the page (it pauses its animations
             // and timers, and the page skips type checks), as a browser
             // does for a background tab.
@@ -222,8 +404,10 @@ fn main() {
                 event: WindowEvent::Resized(_),
                 ..
             } => host.follow_minimised(),
-            Event::UserEvent(UserEvent::Ipc(message)) => host.handle(&message),
+            Event::UserEvent(UserEvent::Ipc(message)) => host.handle(&message, target),
             Event::UserEvent(UserEvent::Drop(path)) => host.open_path(&path),
+            Event::UserEvent(UserEvent::Run(job)) => job(&mut host),
+            Event::UserEvent(UserEvent::LoginLoaded) => host.login_check(),
             _ => {}
         }
     });
@@ -301,7 +485,7 @@ impl Host {
         }
     }
 
-    fn handle(&mut self, message: &str) {
+    fn handle(&mut self, message: &str, target: &EventLoopWindowTarget<UserEvent>) {
         let Ok(mut value) = serde_json::from_str::<Value>(message) else {
             return;
         };
@@ -320,6 +504,8 @@ impl Host {
         let flag = |index: usize| args.get(index).and_then(Value::as_bool).unwrap_or(false);
         match cmd {
             "ready" => {
+                self.push_cloud();
+                self.push_scm();
                 if let Some(path) = self.startup.take() {
                     self.open_path(&path);
                 }
@@ -372,13 +558,53 @@ impl Host {
                 let theme = if flag(0) { Theme::Dark } else { Theme::Light };
                 self.window.set_theme(Some(theme));
             }
-            "setLang" => self.english = text(0) == "en",
+            "setLang" => {
+                self.english = text(0) == "en";
+                lang::set_english(self.english);
+            }
             "openUrl" => {
                 let url = text(0);
                 if url.starts_with("https://") || url.starts_with("http://") {
                     open_url(&url);
                 }
             }
+            "cloudConnect" => self.cloud_connect(cloud::KIND_KEY, text(0).trim().to_string()),
+            "cloudConnectCookie" => {
+                self.cloud_connect(cloud::KIND_COOKIE, roblox::clean_cookie(&text(0)))
+            }
+            "cloudDisconnect" => {
+                if let Some(id) = self.cloud.accounts.active().map(|a| a.id.clone()) {
+                    self.cloud.accounts.remove(&id);
+                }
+                self.cloud.error.clear();
+                self.push_cloud();
+            }
+            "cloudSwitch" => {
+                self.cloud.accounts.set_active(&text(0));
+                self.cloud.error.clear();
+                self.push_cloud();
+            }
+            "cloudRefresh" => self.cloud_refresh(None),
+            "cloudAddPlace" => self.cloud_refresh(Some(text(0))),
+            "cloudGroup" => self.cloud_group(text(0)),
+            "cloudAttachKey" => self.cloud_attach_key(text(0).trim().to_string()),
+            "cloudDetachKey" => {
+                if let Some(id) = self.cloud.accounts.active().map(|a| a.id.clone()) {
+                    if let Some(account) = self.cloud.accounts.find_mut(&id) {
+                        account.key.clear();
+                        account.key_info = json!({});
+                    }
+                    self.cloud.accounts.save();
+                }
+                self.push_cloud();
+            }
+            "cloudLogin" => self.open_login(target),
+            "cloudOpen" => self.cloud_open(text(0), text(1), text(2)),
+            "cloudUpload" => {
+                let bytes = std::mem::take(&mut self.staged);
+                self.cloud_upload(text(0), text(1), bytes, flag(2), flag(3), text(4), text(5));
+            }
+            "git" => self.git(&text(0), text(1)),
             _ => {}
         }
     }
@@ -394,6 +620,8 @@ impl Host {
                 self.path = Some(path.to_path_buf());
                 self.window.set_title(&format!("{name} — {TITLE}"));
                 self.remember(path, &name, size);
+                self.cloud_place = None;
+                self.set_project(project::of_place(path));
                 self.js(&format!("rbxOpenFromHost({}, true)", quote(&name)));
             }
             Err(err) => {
@@ -481,6 +709,894 @@ impl Host {
             "window.__rbxRecents = {}; window.rbxRecentsChanged && rbxRecentsChanged()",
             quote(&list)
         ));
+    }
+}
+
+// ---- Roblox accounts, GitHub projects --------------------------------------
+
+impl Host {
+    fn push_cloud(&self) {
+        self.js(&format!(
+            "window.__rbxCloud = {}; window.rbxCloudChanged && rbxCloudChanged()",
+            quote(&self.cloud.state_json())
+        ));
+    }
+
+    fn push_scm(&self) {
+        self.js(&format!(
+            "window.__rbxGit = {}; window.rbxGitChanged && rbxGitChanged()",
+            quote(&self.scm.json())
+        ));
+    }
+
+    /// A line for the page's Output panel.
+    fn git_log(&self, line: &str) {
+        self.js(&format!("window.rbxGitLog && rbxGitLog({})", quote(line)));
+    }
+
+    /// Runs `work` on its own thread, then `done` with its result here.
+    fn spawn<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Host, T) + Send + 'static,
+    ) {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = work();
+            let _ = proxy.send_event(UserEvent::Run(Box::new(move |host: &mut Host| {
+                done(host, result)
+            })));
+        });
+    }
+
+    /// Sends log lines from any thread to the page.
+    fn logger(&self) -> tools::Log {
+        let proxy = Mutex::new(self.proxy.clone());
+        Arc::new(move |line: String| {
+            if let Ok(proxy) = proxy.lock() {
+                let _ = proxy.send_event(UserEvent::Run(Box::new(move |host: &mut Host| {
+                    host.git_log(&line)
+                })));
+            }
+        })
+    }
+
+    /// A Roblox step with the account screen's busy flag and error banner.
+    fn cloud_task<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> roblox::Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut Host, T) + Send + 'static,
+    ) {
+        if self.cloud.busy {
+            return;
+        }
+        self.cloud.busy = true;
+        self.cloud.error.clear();
+        self.push_cloud();
+        self.spawn(work, move |host, result| {
+            host.cloud.busy = false;
+            match result {
+                Ok(value) => apply(host, value),
+                Err(error) => host.cloud.error = error.message,
+            }
+            host.push_cloud();
+        });
+    }
+
+    fn cloud_connect(&mut self, kind: &'static str, secret: String) {
+        if secret.is_empty() {
+            return;
+        }
+        let stored = secret.clone();
+        self.cloud_task(
+            move || {
+                if kind == cloud::KIND_COOKIE {
+                    cloud::summarize_cookie(&secret, &[])
+                } else {
+                    cloud::summarize_key(&secret, &[])
+                }
+            },
+            move |host, summary| host.cloud.accounts.add(kind, &stored, summary),
+        );
+    }
+
+    /// Re-reads the active account; with `place`, adds that place's game
+    /// first.
+    fn cloud_refresh(&mut self, place: Option<String>) {
+        let Some(mut account) = self.cloud.accounts.active().cloned() else {
+            return;
+        };
+        let id = account.id.clone();
+        self.cloud_task(
+            move || {
+                let mut added = None;
+                if let Some(place) = place {
+                    let universe = roblox::Roblox::new(&account.secret, account.is_cookie())
+                        .universe_of(&place)?;
+                    if !account.extra.contains(&universe) {
+                        account.extra.push(universe.clone());
+                    }
+                    added = Some(universe);
+                }
+                let mut summary = cloud::summarize(&account)?;
+                cloud::keep_loaded_groups(&account.summary, &mut summary);
+                Ok((summary, added))
+            },
+            move |host, (summary, added): (Value, Option<String>)| {
+                if let Some(account) = host.cloud.accounts.find_mut(&id) {
+                    account.summary = summary;
+                    if let Some(universe) = added {
+                        if !account.extra.contains(&universe) {
+                            account.extra.push(universe);
+                        }
+                    }
+                }
+                host.cloud.accounts.save();
+            },
+        );
+    }
+
+    fn cloud_group(&mut self, group: String) {
+        let Some(account) = self
+            .cloud
+            .accounts
+            .active()
+            .filter(|a| a.is_cookie())
+            .cloned()
+        else {
+            return;
+        };
+        let id = account.id.clone();
+        let wanted = group.clone();
+        self.cloud_task(
+            move || cloud::group_universes(&account.secret, &group),
+            move |host, list| {
+                if let Some(account) = host.cloud.accounts.find_mut(&id) {
+                    if let Some(groups) = account
+                        .summary
+                        .get_mut("groups")
+                        .and_then(Value::as_array_mut)
+                    {
+                        for entry in groups {
+                            if entry.get("id").and_then(Value::as_str) == Some(wanted.as_str()) {
+                                entry["loaded"] = json!(true);
+                                entry["universes"] = Value::Array(list.clone());
+                            }
+                        }
+                    }
+                }
+                host.cloud.accounts.save();
+            },
+        );
+    }
+
+    fn cloud_attach_key(&mut self, key: String) {
+        let Some(account) = self
+            .cloud
+            .accounts
+            .active()
+            .filter(|a| a.is_cookie())
+            .cloned()
+        else {
+            return;
+        };
+        let id = account.id.clone();
+        let stored = key.clone();
+        self.cloud_task(
+            move || cloud::check_attached_key(&account, &key),
+            move |host, info| {
+                if let Some(account) = host.cloud.accounts.find_mut(&id) {
+                    account.key = stored;
+                    account.key_info = info;
+                }
+                host.cloud.accounts.save();
+            },
+        );
+    }
+
+    /// roblox.com's sign-in page in a window of its own (InPrivate: nothing
+    /// stays in it); the session is taken as soon as Roblox sets it.
+    fn open_login(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        if let Some(login) = &self.login {
+            login.window.set_focus();
+            return;
+        }
+        let failed = |host: &mut Host, error: String| {
+            host.cloud.error = format!(
+                "{}: {error}",
+                host.tr("Не удалось открыть вход", "Couldn't open the sign-in")
+            );
+            host.push_cloud();
+        };
+        let window = match WindowBuilder::new()
+            .with_title(self.tr(
+                "Вход в Roblox — RobloxExplorer",
+                "Sign in to Roblox — RobloxExplorer",
+            ))
+            .with_inner_size(LogicalSize::new(520.0, 760.0))
+            .with_window_icon(window_icon())
+            .build(target)
+        {
+            Ok(window) => window,
+            Err(error) => return failed(self, error.to_string()),
+        };
+        let mut context = WebContext::new(local_data_dir().map(|dir| dir.join("WebView2-login")));
+        let proxy = self.proxy.clone();
+        let webview = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url("https://www.roblox.com/login")
+            .with_incognito(true)
+            .with_on_page_load_handler(move |event, _url| {
+                if matches!(event, PageLoadEvent::Finished) {
+                    let _ = proxy.send_event(UserEvent::LoginLoaded);
+                }
+            })
+            .build(&window);
+        match webview {
+            Ok(webview) => {
+                self.login = Some(Login {
+                    window,
+                    webview,
+                    _context: context,
+                });
+            }
+            Err(error) => failed(self, error.to_string()),
+        }
+    }
+
+    fn login_check(&mut self) {
+        let Some(login) = &self.login else {
+            return;
+        };
+        let cookies = login
+            .webview
+            .cookies_for_url("https://www.roblox.com")
+            .unwrap_or_default();
+        let Some(session) = cookies
+            .iter()
+            .find(|c| c.name() == ".ROBLOSECURITY" && c.value().len() > 50)
+            .map(|c| c.value().to_string())
+        else {
+            return;
+        };
+        // The app keeps the session (sealed); the sign-in window shouldn't.
+        let _ = login.webview.clear_all_browsing_data();
+        self.login = None;
+        self.window.set_focus();
+        self.cloud_connect(cloud::KIND_COOKIE, session);
+    }
+
+    fn cloud_open(&mut self, universe: String, place: String, name: String) {
+        let Some(account) = self.cloud.accounts.active().cloned() else {
+            let message = self
+                .tr(
+                    "Аккаунт Roblox не подключён",
+                    "No Roblox account is connected",
+                )
+                .to_string();
+            self.js(&format!("rbxOpenFailed({})", quote(&message)));
+            return;
+        };
+        let wanted = place.clone();
+        self.spawn(
+            move || roblox::Roblox::new(&account.secret, account.is_cookie()).download(&wanted),
+            move |host, result| match result {
+                Ok(bytes) => {
+                    if let Ok(mut doc) = host.doc.lock() {
+                        *doc = bytes;
+                    }
+                    // Not a file: "save" goes back to Roblox, never over a file.
+                    host.path = None;
+                    host.window.set_title(&format!("{name} — {TITLE}"));
+                    host.set_project(None);
+                    host.scm.linked = host
+                        .index_file()
+                        .and_then(|file| project::for_place(&file, &place));
+                    host.cloud_place = Some((universe.clone(), place.clone()));
+                    host.push_scm();
+                    host.js(&format!(
+                        "rbxOpenCloud({}, {}, {})",
+                        quote(&name),
+                        quote(&universe),
+                        quote(&place)
+                    ));
+                }
+                Err(error) => host.js(&format!("rbxOpenFailed({})", quote(&error.message))),
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cloud_upload(
+        &mut self,
+        universe: String,
+        place: String,
+        bytes: Vec<u8>,
+        xml: bool,
+        publish: bool,
+        title: String,
+        notes: String,
+    ) {
+        let Some(account) = self.cloud.accounts.active().cloned() else {
+            let message = self
+                .tr(
+                    "Аккаунт Roblox не подключён",
+                    "No Roblox account is connected",
+                )
+                .to_string();
+            self.js(&format!(
+                "rbxCloudUploaded(false, 0, {}, '')",
+                quote(&message)
+            ));
+            return;
+        };
+        self.spawn(
+            move || {
+                cloud::upload(
+                    &account, &universe, &place, &bytes, xml, publish, &title, &notes,
+                )
+            },
+            |host, (result, notes_error): (roblox::Result<i64>, String)| match result {
+                Ok(version) => host.js(&format!(
+                    "rbxCloudUploaded(true, {version}, '', {})",
+                    quote(&notes_error)
+                )),
+                Err(error) => host.js(&format!(
+                    "rbxCloudUploaded(false, 0, {}, '')",
+                    quote(&error.message)
+                )),
+            },
+        );
+    }
+
+    // ---- GitHub ---------------------------------------------------------------
+
+    fn index_file(&self) -> Option<PathBuf> {
+        self.scm.index.clone()
+    }
+
+    /// The open document's project (or none); remembered, and its Git
+    /// status fetched in the background.
+    fn set_project(&mut self, project: Option<project::Project>) {
+        let same = match (&self.scm.project, &project) {
+            (Some(a), Some(b)) => a.dir == b.dir,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.stop_serve();
+        }
+        self.scm.linked = None;
+        self.scm.error.clear();
+        if let (Some(project), Some(file)) = (&project, self.index_file()) {
+            project::remember(&file, project);
+        }
+        self.scm.project = project.clone();
+        self.push_scm();
+        if let Some(project) = project {
+            let ctx = self.ctx();
+            self.spawn(
+                move || scm::refreshed(&ctx, project),
+                |host, fresh| {
+                    if host
+                        .scm
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.dir == fresh.dir)
+                    {
+                        host.scm.project = Some(fresh);
+                        host.push_scm();
+                    }
+                },
+            );
+        }
+    }
+
+    /// Finds out once whether Git Credential Manager is there.
+    fn check_tools(&self) {
+        let dir = self.tools_dir.clone();
+        self.spawn(
+            move || tools::find_git(&dir).map(|git| tools::has_gcm(&git)),
+            |host, gcm| {
+                host.scm.gcm = Some(gcm.unwrap_or(false));
+                host.push_scm();
+            },
+        );
+    }
+
+    fn ctx(&self) -> scm::Ctx {
+        scm::Ctx {
+            tools: tools::Tools {
+                dir: self.tools_dir.clone(),
+                token: self.scm.github.as_ref().map(|a| a.token.clone()),
+                log: self.logger(),
+            },
+            github: self.scm.github.clone(),
+            cancel: self.scm.cancel.clone(),
+        }
+    }
+
+    /// A GitHub step: `busy` shows meanwhile; a failure lands in the
+    /// panel's error line (and the log).
+    fn scm_task<T: Send + 'static>(
+        &mut self,
+        busy: &str,
+        work: impl FnOnce(&scm::Ctx) -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(&mut Host, T) + Send + 'static,
+    ) {
+        if !self.scm.busy.is_empty() {
+            return;
+        }
+        self.scm.busy = busy.to_string();
+        self.scm.error.clear();
+        self.push_scm();
+        self.git_log(busy);
+        let ctx = self.ctx();
+        self.spawn(
+            move || work(&ctx),
+            move |host, result| {
+                host.scm.busy.clear();
+                match result {
+                    Ok(value) => apply(host, value),
+                    Err(error) => {
+                        host.git_log(&error);
+                        host.scm.error = error;
+                    }
+                }
+                host.push_scm();
+            },
+        );
+    }
+
+    fn set_github(&mut self, account: Option<github::Account>) {
+        if let Some(file) = &self.scm.github_file {
+            match &account {
+                Some(account) => account.save(file),
+                None => vault::clear(file),
+            }
+        }
+        self.scm.github = account;
+        self.scm.repos = None;
+    }
+
+    /// The page's `gitCall(cmd, arg)`.
+    fn git(&mut self, cmd: &str, arg: String) {
+        match cmd {
+            "signIn" => {
+                let busy = self.tr(
+                    "Войдите в GitHub в открывшемся окне браузера…",
+                    "Sign in to GitHub in the browser window that opened…",
+                );
+                self.scm_task(busy, scm::sign_in_gcm, |host, account| {
+                    let login = account.login.clone();
+                    host.set_github(Some(account));
+                    host.scm.gcm = Some(true);
+                    let line = format!(
+                        "{} @{login}",
+                        host.tr("GitHub: вошли как", "GitHub: signed in as")
+                    );
+                    host.git_log(&line);
+                });
+            }
+            "signInToken" => {
+                let busy = self.tr("Проверяю токен…", "Checking the token…");
+                self.scm_task(
+                    busy,
+                    move |_| scm::sign_in_token(&arg),
+                    |host, account| {
+                        host.set_github(Some(account));
+                    },
+                );
+            }
+            "signOut" => {
+                self.set_github(None);
+                self.push_scm();
+            }
+            "cancel" => {
+                if let Ok(mut slot) = self.scm.cancel.lock() {
+                    if let Some(child) = slot.as_mut() {
+                        let _ = child.kill();
+                    }
+                }
+            }
+            "dismiss" => {
+                self.scm.error.clear();
+                self.push_scm();
+            }
+            "repos" => {
+                let busy = self.tr("Загружаю список репозиториев…", "Loading the repositories…");
+                self.scm_task(
+                    busy,
+                    |ctx| {
+                        let token = ctx
+                            .github
+                            .as_ref()
+                            .map(|a| a.token.clone())
+                            .unwrap_or_default();
+                        github::repos(&token)
+                    },
+                    |host, list| host.scm.repos = Some(list),
+                );
+            }
+            "pickRoot" => {
+                let picked = rfd::FileDialog::new()
+                    .set_title(self.tr("Папка для проектов", "The folder for projects"))
+                    .set_directory(&self.scm.root)
+                    .pick_folder();
+                if let Some(dir) = picked {
+                    if let Some(config) = &self.config {
+                        let _ = std::fs::create_dir_all(config);
+                        let _ = std::fs::write(
+                            config.join("projects-root.txt"),
+                            dir.display().to_string(),
+                        );
+                    }
+                    self.scm.root = dir;
+                    self.push_scm();
+                }
+            }
+            "create" => self.project_create(&arg),
+            "open" => self.project_open(PathBuf::from(arg)),
+            "openFolder" => {
+                let picked = rfd::FileDialog::new()
+                    .set_title(self.tr(
+                        "Папка проекта (Rojo или RobloxExplorer)",
+                        "The project folder (Rojo or RobloxExplorer)",
+                    ))
+                    .set_directory(&self.scm.root)
+                    .pick_folder();
+                if let Some(dir) = picked {
+                    self.project_open(dir);
+                }
+            }
+            "clone" => {
+                let root = self.scm.root.clone();
+                let busy = format!("{} {arg}…", self.tr("Скачиваю", "Cloning"));
+                self.scm_task(
+                    &busy,
+                    move |ctx| scm::clone(ctx, &root, &arg),
+                    |host, project| host.open_project_place(project),
+                );
+            }
+            "read" => {
+                let Some(project) = self.scm.project.clone() else {
+                    return;
+                };
+                let ctx = self.ctx();
+                self.spawn(
+                    move || scm::read(&ctx, &project),
+                    |host, result| match result {
+                        Ok(files) => host.js(&format!(
+                            "window.rbxProjectFiles && rbxProjectFiles({})",
+                            quote(&files.to_string())
+                        )),
+                        Err(error) => {
+                            host.git_log(&error);
+                            host.scm.error = error;
+                            host.push_scm();
+                        }
+                    },
+                );
+            }
+            "sync" => self.project_sync(&arg),
+            "commit" => {
+                let Some(mut project) = self.scm.project.clone() else {
+                    return;
+                };
+                let busy = self.tr(
+                    "Коммит и отправка на GitHub…",
+                    "Committing and pushing to GitHub…",
+                );
+                self.scm_task(
+                    busy,
+                    move |ctx| scm::commit(ctx, &mut project, &arg).map(|made| (project, made)),
+                    |host, (project, made): (project::Project, bool)| {
+                        host.scm.project = Some(project);
+                        let line = if made {
+                            host.tr(
+                                "Закоммичено и отправлено на GitHub.",
+                                "Committed and pushed to GitHub.",
+                            )
+                        } else {
+                            host.tr(
+                                "Нечего коммитить — отправлено то, что было.",
+                                "Nothing to commit — pushed what was there.",
+                            )
+                        };
+                        host.git_log(line);
+                        host.js(&format!(
+                            "window.rbxGitDone && rbxGitDone('commit', {})",
+                            quote(line)
+                        ));
+                    },
+                );
+            }
+            "pull" => {
+                let Some(mut project) = self.scm.project.clone() else {
+                    return;
+                };
+                let busy = self.tr("Получаю изменения с GitHub…", "Pulling from GitHub…");
+                self.scm_task(
+                    busy,
+                    move |ctx| scm::pull(ctx, &mut project).map(|_| project),
+                    |host, project| host.open_project_place(project),
+                );
+            }
+            "refresh" => {
+                if let Some(project) = self.scm.project.clone() {
+                    self.set_project(Some(project));
+                }
+            }
+            "serve" => {
+                if arg == "off" {
+                    self.stop_serve();
+                    self.push_scm();
+                } else {
+                    self.start_serve();
+                }
+            }
+            "wally" => {
+                let Some(project) = self.scm.project.clone() else {
+                    return;
+                };
+                let busy = self.tr("wally install…", "wally install…");
+                self.scm_task(
+                    busy,
+                    move |ctx| scm::wally_install(ctx, &project.dir),
+                    |host, ()| {
+                        let line = host.tr(
+                            "Пакеты Wally установлены в Packages/.",
+                            "Wally packages installed in Packages/.",
+                        );
+                        host.git_log(line);
+                    },
+                );
+            }
+            "showFolder" => {
+                if let Some(project) = &self.scm.project {
+                    let _ = proc::command("explorer.exe").arg(&project.dir).spawn();
+                }
+            }
+            "openRepo" => {
+                if let Some(project) = &self.scm.project {
+                    if !project.repo.is_empty() {
+                        open_url(&github::web_url(&project.repo));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `create`: the page staged the place's bytes and sent the rest.
+    fn project_create(&mut self, arg: &str) {
+        let place = std::mem::take(&mut self.staged);
+        let options: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+        let text = |key: &str| {
+            options
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let flag = |key: &str| options.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let files = options
+            .get("files")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let project_file = text("project");
+        let wally = flag("wally");
+        let (universe, place_id) = self.cloud_place.clone().unwrap_or_default();
+        if text("mode") == "adopt" {
+            let dir = PathBuf::from(text("dir"));
+            let busy = self.tr(
+                "Записываю версию из Roblox в проект…",
+                "Putting the Roblox version into the project…",
+            );
+            self.scm_task(
+                busy,
+                move |ctx| {
+                    scm::adopt(
+                        ctx,
+                        &dir,
+                        &place,
+                        scm::Files {
+                            files: &files,
+                            project_file: &project_file,
+                        },
+                        wally,
+                    )
+                },
+                |host, project| host.project_ready(project),
+            );
+            return;
+        }
+        let name = text("name");
+        let private = flag("private");
+        let root = self.scm.root.clone();
+        let busy = format!("{} {name}…", self.tr("Создаю проект", "Making the project"));
+        self.scm_task(
+            &busy,
+            move |ctx| {
+                scm::create(
+                    ctx,
+                    &root,
+                    &name,
+                    private,
+                    wally,
+                    &universe,
+                    &place_id,
+                    &place,
+                    scm::Files {
+                        files: &files,
+                        project_file: &project_file,
+                    },
+                )
+            },
+            |host, project| host.project_ready(project),
+        );
+    }
+
+    /// The open document now lives in `project`'s place file.
+    fn project_ready(&mut self, project: project::Project) {
+        let path = project.place_path();
+        let name = file_name(&path);
+        let size = std::fs::metadata(&path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        self.path = Some(path.clone());
+        self.window.set_title(&format!("{name} — {TITLE}"));
+        self.remember(&path, &name, size);
+        self.set_project(Some(project));
+        self.js(&format!(
+            "window.rbxProjectCreated && rbxProjectCreated({})",
+            quote(&name)
+        ));
+    }
+
+    fn project_open(&mut self, dir: PathBuf) {
+        let busy = self.tr("Открываю проект…", "Opening the project…");
+        self.scm_task(
+            busy,
+            move |ctx| scm::open_dir(ctx, &dir),
+            |host, project| host.open_project_place(project),
+        );
+    }
+
+    fn open_project_place(&mut self, project: project::Project) {
+        let path = project.place_path();
+        self.open_path(&path);
+    }
+
+    /// `sync`: the scripts (and Rojo file) to write; maybe a commit.
+    fn project_sync(&mut self, arg: &str) {
+        let Some(mut project) = self.scm.project.clone() else {
+            return;
+        };
+        let options: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+        let files = options
+            .get("files")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let project_file = options
+            .get("project")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let wally = options
+            .get("wally")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let commit = options
+            .get("commit")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        let busy = if commit.is_some() {
+            self.tr(
+                "Записываю скрипты, коммит и отправка…",
+                "Writing scripts, committing and pushing…",
+            )
+        } else {
+            self.tr(
+                "Записываю скрипты в папку проекта…",
+                "Writing scripts to the project folder…",
+            )
+        };
+        self.scm_task(
+            busy,
+            move |ctx| {
+                let line = scm::sync(
+                    ctx,
+                    &mut project,
+                    scm::Files {
+                        files: &files,
+                        project_file: &project_file,
+                    },
+                    wally,
+                    commit.as_deref(),
+                )?;
+                Ok((project, line))
+            },
+            |host, (project, line): (project::Project, String)| {
+                host.scm.project = Some(project);
+                host.git_log(&line);
+                host.js(&format!(
+                    "window.rbxGitDone && rbxGitDone('sync', {})",
+                    quote(&line)
+                ));
+            },
+        );
+    }
+
+    fn start_serve(&mut self) {
+        let Some(project) = self.scm.project.clone() else {
+            return;
+        };
+        if self.scm.serve.is_some() {
+            return;
+        }
+        let port = self.scm.port;
+        let busy = self.tr("Запускаю rojo serve…", "Starting rojo serve…");
+        self.scm_task(
+            busy,
+            move |ctx| scm::serve(ctx, &project.dir, port),
+            move |host, mut cmd| match cmd
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdin(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let log = host.logger();
+                    for stream in [
+                        child
+                            .stdout
+                            .take()
+                            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                        child
+                            .stderr
+                            .take()
+                            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let log = log.clone();
+                        std::thread::spawn(move || {
+                            for line in std::io::BufReader::new(stream)
+                                .lines()
+                                .map_while(Result::ok)
+                            {
+                                if !line.trim().is_empty() {
+                                    log(format!("rojo: {line}"));
+                                }
+                            }
+                        });
+                    }
+                    host.scm.serve = Some(child);
+                    let line = format!(
+                        "{} localhost:{port}",
+                        host.tr(
+                            "Rojo запущен — подключитесь плагином Rojo в Studio:",
+                            "Rojo is running — connect with the Rojo plugin in Studio:"
+                        )
+                    );
+                    host.git_log(&line);
+                }
+                Err(error) => host.scm.error = format!("rojo serve: {error}"),
+            },
+        );
+    }
+
+    fn stop_serve(&mut self) {
+        if let Some(mut child) = self.scm.serve.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let line = self.tr("Rojo остановлен.", "Rojo stopped.");
+            self.git_log(line);
+        }
     }
 }
 

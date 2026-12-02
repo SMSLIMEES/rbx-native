@@ -172,6 +172,20 @@ window.rbxHost = {
       android.cloudUpload(universe, place, xml, publish);
     }
   },
+
+  // GitHub projects: Git, GitHub, Rojo and Wally run in the Windows app
+  // (see crates/rbx_explorer/src/git.rs); elsewhere the state says
+  // "unavailable".
+  gitState() {
+    return android?.gitState ? android.gitState() : "{}";
+  },
+  gitCall(cmd, arg) { android?.gitCall?.(cmd, arg); },
+  // "create"/"adopt": the place's bytes go with it.
+  gitCreate(view, options) {
+    if (!android?.gitCall) return;
+    stage(view.slice());
+    android.gitCall("create", options);
+  },
 };
 // Type checking and formatting (web/luau.js).
 luau.install(window.rbxHost, app);
@@ -215,6 +229,12 @@ window.rbxSaved = (ok, name, message, writable) =>
 window.rbxBack = () => app.rbx_back();
 window.rbxRecentsChanged = () => app.rbx_recents_changed();
 window.rbxCloudChanged = () => app.rbx_cloud_changed();
+// GitHub projects (the Windows app).
+window.rbxGitChanged = () => app.rbx_git_changed();
+window.rbxGitLog = (line) => app.rbx_git_log(String(line));
+window.rbxGitDone = (kind, line) => app.rbx_git_done(String(kind), String(line));
+window.rbxProjectFiles = (json) => app.rbx_project_files(String(json));
+window.rbxProjectCreated = (name) => app.rbx_project_created(String(name));
 // `notesError`: why the version's notes weren't saved (the upload was).
 window.rbxCloudUploaded = (ok, version, message, notesError) =>
   app.rbx_cloud_uploaded(!!ok, Number(version) || 0, message || "", notesError || "");

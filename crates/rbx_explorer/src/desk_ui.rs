@@ -103,72 +103,8 @@ fn activity(act: &str, glyph: &str, label: &str, on: bool, extra: &str) -> Strin
     )
 }
 
-/// The document screen's frame on a computer. The tree (or script list),
-/// the tabs, the middle and the Properties panel are filled in after.
-pub fn desk_screen(
-    document: &Document,
-    tab: Tab,
-    query: &str,
-    script_count: usize,
-    bottom: Option<Bottom>,
-) -> String {
-    let mut out = String::new();
-    out.push_str("<section class=\"screen desk\" data-screen=\"doc\">");
-    out.push_str(&desk_bar(document));
-    out.push_str("<div class=\"desk-body\" id=\"desk\">");
-    // The activity bar (the IDE, Fluent and Material styles show it).
-    let edited = document.edited_count();
-    out.push_str("<nav class=\"activity\" id=\"activity\">");
-    out.push_str(&activity(
-        "tab-tree",
-        s::ACCOUNT_TREE,
-        tr!("Проводник", "Explorer"),
-        tab == Tab::Tree,
-        "",
-    ));
-    out.push_str(&activity(
-        "tab-scripts",
-        s::CODE_BLOCKS,
-        tr!("Скрипты", "Scripts"),
-        tab == Tab::Scripts,
-        &if edited > 0 {
-            format!("<span class=\"act-badge\">{edited}</span>")
-        } else {
-            String::new()
-        },
-    ));
-    out.push_str(&activity(
-        "quick-open",
-        s::SEARCH,
-        tr!("Найти скрипт (Ctrl+P)", "Find a script (Ctrl+P)"),
-        false,
-        "",
-    ));
-    out.push_str(&activity(
-        "bottom-problems",
-        s::ERROR,
-        tr!("Проблемы", "Problems"),
-        bottom == Some(Bottom::Problems),
-        "<span class=\"act-badge err\" id=\"act-diag\" hidden></span>",
-    ));
-    out.push_str(&activity(
-        "bottom-output",
-        s::TERMINAL,
-        tr!("Вывод", "Output"),
-        bottom == Some(Bottom::Output),
-        "",
-    ));
-    out.push_str("<span class=\"grow\"></span>");
-    out.push_str(&activity(
-        "settings",
-        s::SETTINGS,
-        tr!("Настройки", "Settings"),
-        false,
-        "",
-    ));
-    out.push_str(
-        "</nav><aside class=\"pane left-pane\" id=\"left-pane\"><div class=\"pane-head\">",
-    );
+/// The left pane's Explorer or script list (and its head's buttons).
+fn left_pane(out: &mut String, tab: Tab, query: &str, script_count: usize, edited: usize) {
     let (tree_on, scripts_on) = match tab {
         Tab::Tree => (" on", ""),
         Tab::Scripts => ("", " on"),
@@ -212,6 +148,99 @@ pub fn desk_screen(
             "<div class=\"tree\" id=\"tree\"><div class=\"spacer\" id=\"spacer\"></div></div>",
         ),
         Tab::Scripts => out.push_str("<div class=\"scroll\" id=\"slist\"></div>"),
+    }
+}
+
+/// The document screen's frame on a computer. The tree (or script list),
+/// the tabs, the middle and the Properties panel are filled in after.
+pub fn desk_screen(
+    document: &Document,
+    tab: Tab,
+    query: &str,
+    script_count: usize,
+    bottom: Option<Bottom>,
+    git: Option<(bool, usize)>,
+) -> String {
+    let git_on = git.is_some_and(|(on, _)| on);
+    let mut out = String::new();
+    out.push_str("<section class=\"screen desk\" data-screen=\"doc\">");
+    out.push_str(&desk_bar(document));
+    out.push_str("<div class=\"desk-body\" id=\"desk\">");
+    // The activity bar (the IDE, Fluent and Material styles show it).
+    let edited = document.edited_count();
+    out.push_str("<nav class=\"activity\" id=\"activity\">");
+    out.push_str(&activity(
+        "tab-tree",
+        s::ACCOUNT_TREE,
+        tr!("Проводник", "Explorer"),
+        tab == Tab::Tree && !git_on,
+        "",
+    ));
+    out.push_str(&activity(
+        "tab-scripts",
+        s::CODE_BLOCKS,
+        tr!("Скрипты", "Scripts"),
+        tab == Tab::Scripts && !git_on,
+        &if edited > 0 {
+            format!("<span class=\"act-badge\">{edited}</span>")
+        } else {
+            String::new()
+        },
+    ));
+    if let Some((on, changes)) = git {
+        out.push_str(&activity(
+            "tab-git",
+            s::FORK,
+            tr!("Git и GitHub", "Git and GitHub"),
+            on,
+            &if changes > 0 {
+                format!("<span class=\"act-badge\">{changes}</span>")
+            } else {
+                String::new()
+            },
+        ));
+    }
+    out.push_str(&activity(
+        "quick-open",
+        s::SEARCH,
+        tr!("Найти скрипт (Ctrl+P)", "Find a script (Ctrl+P)"),
+        false,
+        "",
+    ));
+    out.push_str(&activity(
+        "bottom-problems",
+        s::ERROR,
+        tr!("Проблемы", "Problems"),
+        bottom == Some(Bottom::Problems),
+        "<span class=\"act-badge err\" id=\"act-diag\" hidden></span>",
+    ));
+    out.push_str(&activity(
+        "bottom-output",
+        s::TERMINAL,
+        tr!("Вывод", "Output"),
+        bottom == Some(Bottom::Output),
+        "",
+    ));
+    out.push_str("<span class=\"grow\"></span>");
+    out.push_str(&activity(
+        "settings",
+        s::SETTINGS,
+        tr!("Настройки", "Settings"),
+        false,
+        "",
+    ));
+    out.push_str(
+        "</nav><aside class=\"pane left-pane\" id=\"left-pane\"><div class=\"pane-head\">",
+    );
+    if git_on {
+        let _ = write!(
+            out,
+            "<span class=\"pane-label git-label\">{}</span><span class=\"grow\"></span>{}</div><div class=\"scroll\" id=\"git-pane\"></div>",
+            tr!("Git и GitHub", "Git and GitHub"),
+            icon_btn("tab-tree", s::CLOSE, tr!("К проводнику", "Back to Explorer"), " sm")
+        );
+    } else {
+        left_pane(&mut out, tab, query, script_count, edited);
     }
     out.push_str("</aside><div class=\"split\" data-split=\"left\"></div>");
     out.push_str("<main class=\"pane code-pane\"><div class=\"tabs-row\"><div class=\"tabs\" id=\"tabs\" role=\"tablist\"></div><div class=\"tab-tools\" id=\"tab-tools\"></div></div><nav class=\"crumbs\" id=\"crumbs\"></nav><div class=\"mid\" id=\"center\"></div>");
@@ -592,7 +621,7 @@ mod tests {
     #[test]
     fn the_frame_has_three_panes() {
         let document = document();
-        let html = desk_screen(&document, Tab::Tree, "", 1, Some(Bottom::Problems));
+        let html = desk_screen(&document, Tab::Tree, "", 1, Some(Bottom::Problems), None);
         for id in [
             "id=\"tree\"",
             "id=\"tabs\"",
@@ -610,8 +639,12 @@ mod tests {
         }
         assert!(!html.contains("nav-bar"), "no phone navigation bar");
         assert!(!html.contains("class=\"fab"), "no floating button");
-        let closed = desk_screen(&document, Tab::Tree, "", 1, None);
+        assert!(!html.contains("tab-git"), "no Git without the Windows app");
+        let closed = desk_screen(&document, Tab::Tree, "", 1, None, None);
         assert!(closed.contains("id=\"bottom\" hidden"));
+        let git = desk_screen(&document, Tab::Tree, "", 1, None, Some((true, 3)));
+        assert!(git.contains("id=\"git-pane\"") && !git.contains("id=\"tree\""));
+        assert!(git.contains("data-act=\"tab-git\""));
     }
 
     #[test]

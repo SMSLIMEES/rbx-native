@@ -1242,3 +1242,42 @@ button.sb-item:hover { background: color-mix(in srgb, currentColor 12%, transpar
 .cpick .d-actions { display: flex; justify-content: flex-end; gap: 8px; }
 @media (pointer: coarse) { .cp-sv { height: 220px; } .cp-hue { height: 28px; } }
 .cpick input { user-select: text; -webkit-user-select: text; }
+
+/* GitHub projects (the Windows app): the Git panel, at the left or in a dialog. */
+.git-pane { display: flex; flex-direction: column; gap: 12px; padding: 12px; font-size: 13px; }
+.dialog .git-pane { padding: 4px 0 0; max-height: 64vh; overflow: auto; }
+.git-pane .btn { height: 34px; padding: 0 14px; font-size: 13px; }
+.git-pane .btn svg.i { width: 16px; height: 16px; }
+.git-pane .field .lbl { background: var(--surface); }
+.dialog .git-pane .field .lbl, .git-settings .field .lbl { background: var(--surface-container-high); }
+.git-pane .field input { height: 44px; }
+.git-pane .field textarea { min-height: 64px; font-size: 13px; padding: 10px 12px; }
+.git-pane .field textarea:focus { padding: 9px 11px; }
+.git-h { font-size: 11px; font-weight: 600; letter-spacing: .8px; text-transform: uppercase; color: var(--on-surface-variant); margin-top: 4px; }
+.git-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.git-note { color: var(--on-surface-variant); line-height: 1.45; }
+.git-note.warn { color: var(--on-tertiary-container); background: var(--tertiary-container); padding: 8px 10px; border-radius: 8px; }
+.git-user, .git-check { display: flex; gap: 10px; align-items: center; }
+.git-user .txt, .git-check .txt { display: flex; flex-direction: column; min-width: 0; }
+.git-user .head, .git-check .head { font-weight: 600; color: var(--on-surface); }
+.git-user .sup, .git-check .sup { color: var(--on-surface-variant); font-size: 12px; }
+.git-check { cursor: pointer; align-items: flex-start; }
+.git-check input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--primary); flex: none; }
+.git-proj { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; background: var(--surface-container); }
+.git-proj .head { font-weight: 600; font-size: 14px; color: var(--on-surface); }
+.git-proj .sup { color: var(--on-surface-variant); font-size: 12px; word-break: break-all; }
+.git-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; color: var(--on-surface-variant); font-size: 12px; }
+.git-facts svg.i, .git-link svg.i { width: 14px; height: 14px; vertical-align: -2px; }
+.git-link { display: inline-flex; gap: 6px; align-items: center; color: var(--primary); font-size: 12px; text-align: left; }
+.git-busy, .git-error { display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-radius: 8px; }
+.git-busy { background: var(--secondary-container); color: var(--on-secondary-container); }
+.git-busy span, .git-error span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.git-busy .btn { height: 28px; padding: 0 10px; }
+.git-error { background: var(--error-container); color: var(--on-error-container); }
+.git-error svg.i { flex: none; }
+.spinner.sm { width: 18px; height: 18px; flex: none; }
+.git-pad { display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; font-size: 14px; }
+.git-repos { display: flex; flex-direction: column; max-height: 46vh; overflow: auto; margin: 12px -8px 0; }
+.git-repos .li { min-height: 48px; gap: 12px; padding: 6px 8px; border-radius: 8px; }
+.git-repos .li .lead { width: 32px; height: 32px; }
+.git-label { flex: 1; }

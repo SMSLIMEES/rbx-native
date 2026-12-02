@@ -103,7 +103,8 @@ fn file_icon(name: &str) -> &'static str {
 }
 
 /// The start screen.
-pub fn home(recents: &[Recent], theme_icon: &str, cloud: &CloudState) -> String {
+/// `extra`: more cards from the host (GitHub projects on Windows).
+pub fn home(recents: &[Recent], theme_icon: &str, cloud: &CloudState, extra: &str) -> String {
     let mut out = String::new();
     out.push_str("<section class=\"screen\" data-screen=\"home\"><header class=\"top-bar medium\"><div class=\"row\">");
     out.push_str(&icon_btn("theme", theme_icon, tr!("Тема", "Theme"), ""));
@@ -138,6 +139,7 @@ pub fn home(recents: &[Recent], theme_icon: &str, cloud: &CloudState) -> String 
         icon(s::FOLDER_OPEN)
     ));
     out.push_str(&home_cloud_card(cloud));
+    out.push_str(extra);
     if !recents.is_empty() {
         out.push_str(tr!(
             "<div class=\"section-title\">Недавние</div><div class=\"list card\">",
@@ -170,8 +172,8 @@ fn home_cloud_card(cloud: &CloudState) -> String {
         (
             tr!("Плейсы Roblox", "Roblox places").to_string(),
             tr!(
-                "Доступно в приложении для Android",
-                "Available in the Android app"
+                "Доступно в приложениях для Android и Windows",
+                "Available in the Android and Windows apps"
             )
             .to_string(),
         )
@@ -1499,7 +1501,8 @@ mod tests {
     #[test]
     fn cloud_screens_render() {
         let browser = CloudState::default();
-        assert!(home(&[], s::CONTRAST, &browser).contains("Доступно в приложении для Android"));
+        assert!(home(&[], s::CONTRAST, &browser, "")
+            .contains("Доступно в приложениях для Android и Windows"));
         let view = CloudView::default();
         assert!(cloud_screen(&browser, &view).contains("Только в приложении для Android"));
 
@@ -1521,7 +1524,7 @@ mod tests {
         assert!(html.contains("Стартовый плейс · ID 20"));
         // The key cannot publish: say which permission is missing.
         assert!(html.contains("universe-places → Write"));
-        assert!(home(&[], s::CONTRAST, &connected).contains("Аккаунт подключён · 1 плейс"));
+        assert!(home(&[], s::CONTRAST, &connected, "").contains("Аккаунт подключён · 1 плейс"));
         // Adding another account shows the sign-in again.
         let adding = CloudView {
             adding: true,

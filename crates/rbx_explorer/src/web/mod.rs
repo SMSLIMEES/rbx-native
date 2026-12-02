@@ -13,6 +13,7 @@ mod desk;
 mod dom;
 mod editing;
 mod editor;
+mod git;
 mod luau;
 mod picker;
 
@@ -227,6 +228,8 @@ struct App {
     picker: Option<picker::Picker>,
     /// Whether the suggestion strip may be scrolled off its first chip.
     suggest_scrolled: bool,
+    /// GitHub projects (the Windows app).
+    git: git::GitView,
 }
 
 thread_local! {
@@ -309,6 +312,7 @@ pub fn start() {
         bottom: crate::desk_ui::Bottom::from_key(
             &dom::storage_get("bottom").unwrap_or_else(|| "problems".to_string()),
         ),
+        git: git::GitView::default(),
     };
     ui::set_desktop(app.desktop);
     // The language: the one picked in settings, else the page's guess from
@@ -327,6 +331,7 @@ pub fn start() {
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     install_listeners();
     with_app(|app| {
+        app.git_init();
         app.apply_theme();
         app.apply_style();
         app.render();
@@ -713,7 +718,12 @@ impl App {
             Screen::Home => {
                 let recents = parse_recents(&recents());
                 self.cloud = CloudState::parse(&cloud_state());
-                self.set_screen(&ui::home(&recents, self.theme_icon(), &self.cloud));
+                let extra = if self.git_available() {
+                    crate::git::home_card(&self.git.state)
+                } else {
+                    String::new()
+                };
+                self.set_screen(&ui::home(&recents, self.theme_icon(), &self.cloud, &extra));
             }
             Screen::Cloud => {
                 self.cloud = CloudState::parse(&cloud_state());
@@ -769,6 +779,11 @@ impl App {
                     style: self.style,
                     typecheck: self.luau.on,
                     host: host_is_app(),
+                    extra: &if self.git_available() {
+                        crate::git::settings_section(&self.git.state, git::sync_mode())
+                    } else {
+                        String::new()
+                    },
                 });
                 self.set_screen(&html);
             }
@@ -1007,6 +1022,7 @@ impl App {
                     self.selected = Some(script);
                     self.open_script(script);
                 }
+                self.git_opened();
                 true
             }
             Err(err) => {
@@ -1093,6 +1109,11 @@ impl App {
         };
         // A copy saved to a file is that file now, not the Roblox place.
         self.cloud_target = None;
+        let summary = if self.git.state.project.is_some() {
+            self.edited_summary()
+        } else {
+            String::new()
+        };
         self.mark_saved(
             &name,
             format,
@@ -1100,6 +1121,9 @@ impl App {
             after,
             &trf!("Сохранено: {name}", "Saved: {name}"),
         );
+        if after != AfterSave::Close {
+            self.git_after_save(&summary);
+        }
     }
 
     /// After any successful save: the document is clean as of `name`.
@@ -1268,14 +1292,29 @@ impl App {
             Tab::Scripts => self.script_query.clone(),
         };
         let html = if self.desktop {
-            crate::desk_ui::desk_screen(document, self.tab, &query, self.scripts.len(), self.bottom)
+            let git = self.git.state.available.then(|| {
+                (
+                    self.git.pane,
+                    self.git.state.project.as_ref().map_or(0, |p| p.changes),
+                )
+            });
+            crate::desk_ui::desk_screen(
+                document,
+                self.tab,
+                &query,
+                self.scripts.len(),
+                self.bottom,
+                git,
+            )
         } else {
             ui::document_screen(document, self.tab, &query, self.scripts.len())
         };
         self.remember_view();
         self.renaming = None;
         self.set_screen(&html);
+        let git_pane = self.desktop && self.git.pane && self.git.state.available;
         match self.tab {
+            _ if git_pane => self.draw_git_pane(),
             Tab::Tree => {
                 dom::set_html("chips", &ui::tree_chips(&self.explorer));
                 self.drawn_rows = (usize::MAX, 0);
@@ -1359,6 +1398,12 @@ impl App {
     }
 
     fn switch_tab(&mut self, tab: Tab) {
+        if self.git.pane {
+            self.git.pane = false;
+            self.tab = tab;
+            self.render_doc();
+            return;
+        }
         if self.tab == tab {
             // A second tap on the current tab scrolls it to the top.
             let id = if tab == Tab::Tree { "tree" } else { "slist" };
@@ -1456,6 +1501,8 @@ impl App {
     fn close_overlay(&mut self) {
         self.sheet_ref = None;
         self.edit_target = None;
+        self.git.dialog = false;
+        self.git.clone = false;
         if self.overlay != Overlay::None {
             dom::set_html("overlay", "");
             self.overlay = Overlay::None;
@@ -1960,6 +2007,10 @@ impl App {
         if self.edit_act(act, element, referent) {
             return;
         }
+        if act == "tab-git" || act.starts_with("git-") {
+            self.git_act(act, element);
+            return;
+        }
         match act {
             "pick" => pick(),
             "cloud" => {
@@ -2183,6 +2234,9 @@ impl App {
                 let mut items = self.cloud_menu_items();
                 if !items.is_empty() {
                     items.push(None);
+                }
+                if self.git_available() {
+                    items.push(Some(("tab-git", s::FORK, tr!("Git и GitHub", "Git and GitHub"), "")));
                 }
                 items.extend([
                     Some(("save-as", s::SAVE_AS, tr!("Сохранить копию…", "Save a copy…"), "")),
@@ -2598,6 +2652,10 @@ impl App {
         }
         if id.starts_with("set-") {
             self.settings_input(id);
+            return;
+        }
+        if id.starts_with("git-") {
+            self.git_input(id);
             return;
         }
         match id {

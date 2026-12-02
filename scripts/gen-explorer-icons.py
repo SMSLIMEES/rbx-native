@@ -135,6 +135,16 @@ ICONS = [
     ("DOCK_BOTTOM", "dock_to_bottom"),
     ("STYLE", "style"),
     ("SPACE_DASHBOARD", "space_dashboard"),
+    # GitHub projects (Windows).
+    ("COMMIT", "commit"),
+    ("SYNC", "sync"),
+    ("DOWNLOAD", "download"),
+    ("UPLOAD", "upload"),
+    ("FORK", "fork_right"),
+    ("FOLDER", "folder"),
+    ("PLAY", "play_arrow"),
+    ("STOP", "stop"),
+    ("PACKAGE", "package_2"),
     # Classes in the Explorer (filled reads better at 20 px).
     ("C_PUBLIC", "public-fill"),
     ("C_GROUP", "group-fill"),
