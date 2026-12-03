@@ -27,6 +27,7 @@
 mod cloud;
 mod github;
 mod lang;
+mod local;
 mod net;
 mod proc;
 mod project;
@@ -128,12 +129,18 @@ const BRIDGE: &str = r#"
     cloudGroup: (id) => send("cloudGroup", String(id)),
     cloudAttachKey: (key) => send("cloudAttachKey", String(key)),
     cloudDetachKey: () => send("cloudDetachKey"),
+    // Local copies of Roblox places (`__rbxLocal` is their list).
+    localSaves: () => window.__rbxLocal || "[]",
+    localSave: (universe, place, name) => send("localSave", String(universe), String(place), String(name)),
+    localOpen: (universe, place) => send("localOpen", String(universe), String(place)),
+    localDiscard: (place) => send("localDiscard", String(place)),
     // GitHub projects (`__rbxGit` is their state).
     gitState: () => window.__rbxGit || "{}",
     gitCall: (cmd, arg) => send("git", String(cmd), String(arg ?? "")),
   };
   window.__rbxCloud = __CLOUD__;
   window.__rbxGit = __GIT__;
+  window.__rbxLocal = __LOCAL__;
 })();
 "#;
 
@@ -242,6 +249,8 @@ struct Host {
     /// The Roblox place the open document came from.
     cloud_place: Option<(String, String)>,
     scm: Scm,
+    /// Local copies of Roblox places, until they reach Roblox.
+    local: local::Store,
 }
 
 fn main() {
@@ -317,6 +326,11 @@ fn main() {
         login: None,
         cloud_place: None,
         scm,
+        local: local::Store::new(
+            local_data_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("local"),
+        ),
     };
 
     // WebView2 keeps the page's storage (settings, theme) here.
@@ -328,7 +342,8 @@ fn main() {
                 .unwrap_or_else(|_| "\"[]\"".into()),
         )
         .replace("__CLOUD__", &quote(&host.cloud.state_json()))
-        .replace("__GIT__", &quote(&host.scm.json()));
+        .replace("__GIT__", &quote(&host.scm.json()))
+        .replace("__LOCAL__", &quote(&host.local.json()));
     let doc = host.doc.clone();
     let ipc_proxy = proxy.clone();
     let drop_proxy: EventLoopProxy<UserEvent> = proxy;
@@ -604,6 +619,23 @@ impl Host {
                 let bytes = std::mem::take(&mut self.staged);
                 self.cloud_upload(text(0), text(1), bytes, flag(2), flag(3), text(4), text(5));
             }
+            "localSave" => {
+                let bytes = std::mem::take(&mut self.staged);
+                let result = self.local.save(&text(0), &text(1), &text(2), &bytes);
+                self.push_local();
+                match result {
+                    Ok(()) => self.js("rbxLocalSaved(true, '')"),
+                    Err(error) => self.js(&format!(
+                        "rbxLocalSaved(false, {})",
+                        quote(&error.to_string())
+                    )),
+                }
+            }
+            "localOpen" => self.local_open(text(0), text(1)),
+            "localDiscard" => {
+                self.local.discard(&text(0));
+                self.push_local();
+            }
             "git" => self.git(&text(0), text(1)),
             _ => {}
         }
@@ -683,16 +715,30 @@ impl Host {
     /// Puts `path` first in the recent list and tells the page.
     fn remember(&mut self, path: &Path, name: &str, size: usize) {
         let id = path.to_string_lossy().to_string();
+        self.remember_entry(json!({ "id": id, "name": name, "size": size }));
+    }
+
+    /// Puts a place from the account first in the recent list: tapping it
+    /// downloads it again (or offers its local copy).
+    fn remember_place(&mut self, universe: &str, place: &str, name: &str, size: usize) {
+        self.remember_entry(json!({
+            "id": format!("roblox:{universe}:{place}"),
+            "name": name,
+            "size": size,
+            "universe": universe,
+            "place": place,
+        }));
+    }
+
+    fn remember_entry(&mut self, mut entry: Value) {
+        let id = entry["id"].as_str().unwrap_or_default().to_string();
         self.recents
             .retain(|recent| recent["id"].as_str() != Some(id.as_str()));
-        let time = SystemTime::now()
+        entry["time"] = json!(SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        self.recents.insert(
-            0,
-            json!({ "id": id, "name": name, "size": size, "time": time }),
-        );
+            .unwrap_or(0));
+        self.recents.insert(0, entry);
         self.recents.truncate(MAX_RECENTS);
         self.store_recents();
     }
@@ -719,6 +765,13 @@ impl Host {
         self.js(&format!(
             "window.__rbxCloud = {}; window.rbxCloudChanged && rbxCloudChanged()",
             quote(&self.cloud.state_json())
+        ));
+    }
+
+    fn push_local(&self) {
+        self.js(&format!(
+            "window.__rbxLocal = {}; window.rbxLocalChanged && rbxLocalChanged()",
+            quote(&self.local.json())
         ));
     }
 
@@ -980,29 +1033,70 @@ impl Host {
         self.spawn(
             move || roblox::Roblox::new(&account.secret, account.is_cookie()).download(&wanted),
             move |host, result| match result {
-                Ok(bytes) => {
-                    if let Ok(mut doc) = host.doc.lock() {
-                        *doc = bytes;
-                    }
-                    // Not a file: "save" goes back to Roblox, never over a file.
-                    host.path = None;
-                    host.window.set_title(&format!("{name} — {TITLE}"));
-                    host.set_project(None);
-                    host.scm.linked = host
-                        .index_file()
-                        .and_then(|file| project::for_place(&file, &place));
-                    host.cloud_place = Some((universe.clone(), place.clone()));
-                    host.push_scm();
-                    host.js(&format!(
-                        "rbxOpenCloud({}, {}, {})",
-                        quote(&name),
-                        quote(&universe),
-                        quote(&place)
-                    ));
-                }
+                Ok(bytes) => host.opened_place(&universe, &place, &name, bytes, false),
                 Err(error) => host.js(&format!("rbxOpenFailed({})", quote(&error.message))),
             },
         );
+    }
+
+    /// A place's bytes — downloaded, or its local copy (`local`) — go to
+    /// the page, bound to the place so "save" goes back there.
+    fn opened_place(
+        &mut self,
+        universe: &str,
+        place: &str,
+        name: &str,
+        bytes: Vec<u8>,
+        local: bool,
+    ) {
+        let size = bytes.len();
+        if let Ok(mut doc) = self.doc.lock() {
+            *doc = bytes;
+        }
+        // Not a file: "save" goes back to Roblox, never over a file.
+        self.path = None;
+        self.window.set_title(&format!("{name} — {TITLE}"));
+        self.set_project(None);
+        self.scm.linked = self
+            .index_file()
+            .and_then(|file| project::for_place(&file, place));
+        self.cloud_place = Some((universe.to_string(), place.to_string()));
+        self.remember_place(universe, place, name, size);
+        self.push_scm();
+        self.js(&format!(
+            "rbxOpenCloud({}, {}, {}, {local})",
+            quote(name),
+            quote(universe),
+            quote(place)
+        ));
+    }
+
+    /// Opens `place`'s local copy.
+    fn local_open(&mut self, universe: String, place: String) {
+        match self.local.read(&place) {
+            Ok((meta, bytes)) => {
+                let name = meta["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .map_or_else(|| format!("{place}.rbxl"), str::to_string);
+                let universe = meta["universe"]
+                    .as_str()
+                    .filter(|u| !u.is_empty())
+                    .map_or(universe, str::to_string);
+                self.opened_place(&universe, &place, &name, bytes, true);
+            }
+            Err(error) => {
+                let message = format!(
+                    "{}: {error}",
+                    self.tr(
+                        "Не удалось открыть локальную копию",
+                        "Couldn't open the local copy"
+                    )
+                );
+                self.push_local();
+                self.js(&format!("rbxOpenFailed({})", quote(&message)));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

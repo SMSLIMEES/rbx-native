@@ -49,7 +49,16 @@ impl App {
             .cloud_target
             .as_ref()
             .map_or(!self.cloud.can_save_any(), |target| target.publish_only);
-        save_ui::menu_items(bound, can_upload, publish_only)
+        let mut items = save_ui::menu_items(bound, can_upload, publish_only);
+        if bound && place && self.local_available() {
+            items.push(Some((
+                "local-save",
+                s::DOWNLOAD,
+                tr!("Сохранить локально", "Save locally"),
+                "",
+            )));
+        }
+        items
     }
 
     /// Whether uploads from here can only publish (a roblox.com sign-in).
@@ -587,21 +596,15 @@ impl App {
         if !ok {
             // The "sending…" note is stale under the dialog.
             self.clear_snack();
-
-            self.show_dialog(&ui::dialog(
-                Some(s::CLOUD_OFF),
-                if upload.publish {
-                    tr!("Не удалось опубликовать", "Couldn't publish")
-                } else {
-                    tr!("Не удалось сохранить в Roblox", "Couldn't save to Roblox")
-                },
-                &trf!("{}<br><br>Правки остались в приложении — можно попробовать ещё раз или сохранить копию в файл.", "{}<br><br>Your edits are still in the app — try again or save a copy to a file.",
-                    ui::esc(message)
-                ),
-                &[("dismiss", tr!("Понятно", "OK"), "text"), ("save-as", tr!("Сохранить копию", "Save a copy"), "text")],
-            ));
+            if self.local_available() && self.cloud_target.is_some() && self.document.is_some() {
+                // Kept on the device until it reaches Roblox.
+                self.save_local(upload.after, Some((upload.publish, message.to_string())));
+            } else {
+                self.upload_failed_dialog(upload.publish, message, "");
+            }
             return;
         }
+        self.local_uploaded(&upload.target.place);
         let moved = self
             .cloud_target
             .as_ref()

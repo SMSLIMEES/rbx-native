@@ -14,6 +14,7 @@ mod dom;
 mod editing;
 mod editor;
 mod git;
+mod localsave;
 mod luau;
 mod picker;
 
@@ -230,6 +231,8 @@ struct App {
     suggest_scrolled: bool,
     /// GitHub projects (the Windows app).
     git: git::GitView,
+    /// Local copies of Roblox places.
+    local: localsave::LocalView,
 }
 
 thread_local! {
@@ -313,6 +316,7 @@ pub fn start() {
             &dom::storage_get("bottom").unwrap_or_else(|| "problems".to_string()),
         ),
         git: git::GitView::default(),
+        local: localsave::LocalView::default(),
     };
     ui::set_desktop(app.desktop);
     // The language: the one picked in settings, else the page's guess from
@@ -372,7 +376,14 @@ pub fn rbx_open(name: String, bytes: Vec<u8>, writable: bool) {
 /// A place downloaded from Roblox arrived: open it, bound to its place so
 /// "save" goes back there.
 #[wasm_bindgen]
-pub fn rbx_open_cloud(name: String, bytes: Vec<u8>, universe: String, place: String) {
+/// `local`: it is the place's local copy, which Roblox doesn't have yet.
+pub fn rbx_open_cloud(
+    name: String,
+    bytes: Vec<u8>,
+    universe: String,
+    place: String,
+    local: Option<bool>,
+) {
     with_app(|app| {
         app.cloud_loading = None;
         if app.open(&name, &bytes, false) {
@@ -383,6 +394,9 @@ pub fn rbx_open_cloud(name: String, bytes: Vec<u8>, universe: String, place: Str
                 name,
                 publish_only,
             });
+            if local == Some(true) {
+                app.local_opened();
+            }
         }
     });
 }
@@ -391,7 +405,8 @@ pub fn rbx_open_cloud(name: String, bytes: Vec<u8>, universe: String, place: Str
 #[wasm_bindgen]
 pub fn rbx_open_failed(message: String) {
     with_app(|app| {
-        let from_cloud = app.cloud_loading.take().is_some();
+        let loading = app.cloud_loading.take();
+        let from_cloud = loading.is_some();
         if app.screen == Screen::Loading {
             app.screen = if app.document.is_some() {
                 Screen::Doc
@@ -402,7 +417,12 @@ pub fn rbx_open_failed(message: String) {
             };
             app.render();
         }
-        if from_cloud {
+        let offered = loading.as_ref().is_some_and(|target| {
+            app.local_offer_after_failure(&target.place, &target.universe, &message)
+        });
+        if offered {
+            // The local copy is offered instead.
+        } else if from_cloud {
             app.show_dialog(&ui::dialog(
                 Some(s::CLOUD_OFF),
                 tr!("Не удалось скачать плейс", "Couldn't download the place"),
@@ -716,13 +736,20 @@ impl App {
     fn render(&mut self) {
         match self.screen {
             Screen::Home => {
-                let recents = parse_recents(&recents());
                 self.cloud = CloudState::parse(&cloud_state());
-                let extra = if self.git_available() {
-                    crate::git::home_card(&self.git.state)
+                let mut extra = if self.local_available() {
+                    self.local_home_section()
                 } else {
                     String::new()
                 };
+                // Places with a local copy show in that card, not twice.
+                let recents: Vec<Recent> = parse_recents(&recents())
+                    .into_iter()
+                    .filter(|recent| !self.local_hides_recent(&recent.id))
+                    .collect();
+                if self.git_available() {
+                    extra.push_str(&crate::git::home_card(&self.git.state));
+                }
                 self.set_screen(&ui::home(&recents, self.theme_icon(), &self.cloud, &extra));
             }
             Screen::Cloud => {
@@ -740,6 +767,10 @@ impl App {
                     self.cloud_view.adding = false;
                 }
                 self.set_screen(&ui::cloud_screen(&self.cloud, &self.cloud_view));
+                if self.local_available() {
+                    self.local_refresh();
+                    self.mark_local_rows();
+                }
                 // Four tabs overflow a phone: keep the selected one in view.
                 if let Some(chip) = dom::by_id("app")
                     .and_then(|app| {
@@ -990,6 +1021,8 @@ impl App {
             Ok(document) => {
                 self.cloud_target = None;
                 self.pending_cloud = None;
+                self.local.unsynced = false;
+                self.local.pending = None;
                 self.explorer = Explorer::new(document.dom());
                 self.scripts = all_scripts(document.dom());
                 let dialect = luau::starting_dialect(&document);
@@ -1216,6 +1249,8 @@ impl App {
     fn close_document(&mut self) {
         let from_cloud = self.cloud_target.take().is_some();
         self.pending_cloud = None;
+        self.local.unsynced = false;
+        self.local.pending = None;
         self.pick = None;
         self.document = None;
         self.editor = None;
@@ -1337,6 +1372,7 @@ impl App {
             self.draw_luau_status();
             self.draw_caret_status();
         }
+        self.local_title();
     }
 
     fn size_tree(&self) {
@@ -1581,6 +1617,7 @@ impl App {
             dom::set_disabled("doc-undo", !document.can_undo());
             dom::set_hidden("doc-redo", !document.can_redo());
         }
+        self.local_title();
     }
 
     // ---- the editor ----------------------------------------------------
@@ -2180,9 +2217,11 @@ impl App {
                 let universe = element.get_attribute("data-u").unwrap_or_default();
                 let place = element.get_attribute("data-p").unwrap_or_default();
                 if !universe.is_empty() && !place.is_empty() {
-                    self.open_cloud_place(&universe, &place);
+                    self.open_place(&universe, &place);
                 }
             }
+            "local-open" | "local-pick-local" | "local-pick-cloud" | "local-delete"
+            | "local-delete-ok" | "local-save" => self.local_act(act, element),
             "cloud-save" | "cloud-save-notes" | "cloud-notes-ok" | "cloud-publish"
             | "cloud-publish-ok" | "cloud-save-as" | "cloud-publish-as" | "cloud-pick"
             | "cloud-pick-back" | "cloud-pick-group" | "cloud-pick-id" | "cloud-pick-id-ok"
@@ -2190,7 +2229,12 @@ impl App {
             | "cloud-key-remove-ok" => self.cloud_save_act(act, element),
             "recent" => {
                 if let Some(id) = element.get_attribute("data-id") {
-                    open_recent(&id);
+                    // A place from the account: downloaded again (or its
+                    // local copy).
+                    match crate::local::parse_recent_id(&id) {
+                        Some((universe, place)) => self.open_place(&universe, &place),
+                        None => open_recent(&id),
+                    }
                 }
             }
             "theme" => {
@@ -2219,7 +2263,8 @@ impl App {
             "save" => {
                 self.close_overlay();
                 let dirty = self.document.as_ref().is_some_and(Document::is_dirty);
-                if !dirty && (self.writable || self.cloud_target.is_some()) {
+                let unsynced = self.local.unsynced && self.cloud_target.is_some();
+                if !dirty && !unsynced && (self.writable || self.cloud_target.is_some()) {
                     self.snack(if self.cloud_target.is_some() {
                         tr!("Изменений нет — плейс уже сохранён в Roblox", "No changes — the place is already saved to Roblox")
                     } else {
@@ -3051,7 +3096,51 @@ impl App {
     }
 }
 
-/// The host's recents, as JSON: `[{"id", "name", "size", "time"}]`.
+/// Midnight today, local time, in milliseconds.
+fn today_start() -> f64 {
+    let now = js_sys::Date::new_0();
+    js_sys::Date::new_with_year_month_day(
+        now.get_full_year(),
+        now.get_month() as i32,
+        now.get_date() as i32,
+    )
+    .get_time()
+}
+
+/// A time as the lists show it: "Today", "Yesterday" or the date.
+fn when_label(time: f64) -> String {
+    let today = today_start();
+    if time >= today {
+        tr!("Сегодня", "Today").to_string()
+    } else if time >= today - 86_400_000.0 {
+        tr!("Вчера", "Yesterday").to_string()
+    } else {
+        let date = js_sys::Date::new(&JsValue::from_f64(time));
+        format!("{:02}.{:02}", date.get_date(), date.get_month() + 1)
+    }
+}
+
+/// A time with the hour: "сегодня, 14:05", "12.03, 09:30".
+fn when_full(time: f64) -> String {
+    let date = js_sys::Date::new(&JsValue::from_f64(time));
+    let clock = format!("{:02}:{:02}", date.get_hours(), date.get_minutes());
+    let today = today_start();
+    if time >= today {
+        trf!("сегодня, {clock}", "today, {clock}")
+    } else if time >= today - 86_400_000.0 {
+        trf!("вчера, {clock}", "yesterday, {clock}")
+    } else {
+        format!(
+            "{:02}.{:02}.{}, {clock}",
+            date.get_date(),
+            date.get_month() + 1,
+            date.get_full_year()
+        )
+    }
+}
+
+/// The host's recents, as JSON: `[{"id", "name", "size", "time"}]`, and
+/// for places from the account `"universe"` and `"place"` too.
 fn parse_recents(json: &str) -> Vec<Recent> {
     let Ok(value) = js_sys::JSON::parse(json) else {
         return Vec::new();
@@ -3059,13 +3148,6 @@ fn parse_recents(json: &str) -> Vec<Recent> {
     let Some(array) = value.dyn_ref::<js_sys::Array>() else {
         return Vec::new();
     };
-    let now = js_sys::Date::new_0();
-    let today = js_sys::Date::new_with_year_month_day(
-        now.get_full_year(),
-        now.get_month() as i32,
-        now.get_date() as i32,
-    )
-    .get_time();
     let get = |item: &JsValue, key: &str| js_sys::Reflect::get(item, &JsValue::from_str(key)).ok();
     array
         .iter()
@@ -3074,32 +3156,27 @@ fn parse_recents(json: &str) -> Vec<Recent> {
             let name = get(&item, "name")?.as_string()?;
             let size = get(&item, "size").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let time = get(&item, "time").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let format = if name.to_ascii_lowercase().ends_with('x') {
-                "XML"
+            let size = crate::props::human_bytes(size as usize);
+            let detail = if crate::local::parse_recent_id(&id).is_some() {
+                trf!("Плейс из Roblox · {size}", "Roblox place · {size}")
             } else {
-                tr!("бинарный", "binary")
-            };
-            let kind = if name.to_ascii_lowercase().contains(".rbxl") {
-                tr!("Место", "Place")
-            } else {
-                tr!("Модель", "Model")
-            };
-            let when = if time >= today {
-                tr!("Сегодня", "Today").to_string()
-            } else if time >= today - 86_400_000.0 {
-                tr!("Вчера", "Yesterday").to_string()
-            } else {
-                let date = js_sys::Date::new(&JsValue::from_f64(time));
-                format!("{:02}.{:02}", date.get_date(), date.get_month() + 1)
+                let format = if name.to_ascii_lowercase().ends_with('x') {
+                    "XML"
+                } else {
+                    tr!("бинарный", "binary")
+                };
+                let kind = if name.to_ascii_lowercase().contains(".rbxl") {
+                    tr!("Место", "Place")
+                } else {
+                    tr!("Модель", "Model")
+                };
+                format!("{kind} · {format} · {size}")
             };
             Some(Recent {
                 id,
                 name,
-                detail: format!(
-                    "{kind} · {format} · {}",
-                    crate::props::human_bytes(size as usize)
-                ),
-                when,
+                detail,
+                when: when_label(time),
             })
         })
         .collect()

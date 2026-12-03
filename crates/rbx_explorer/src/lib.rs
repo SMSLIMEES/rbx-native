@@ -21,6 +21,7 @@ pub mod git;
 pub mod highlight;
 pub mod history;
 pub mod icons;
+pub mod local;
 pub mod props;
 pub mod rojo;
 pub mod save_ui;

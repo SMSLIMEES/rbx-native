@@ -1285,3 +1285,11 @@ button.sb-item:hover { background: color-mix(in srgb, currentColor 12%, transpar
 .git-repos .li { min-height: 48px; gap: 12px; padding: 6px 8px; border-radius: 8px; }
 .git-repos .li .lead { width: 32px; height: 32px; }
 .git-label { flex: 1; }
+
+/* Local copies of Roblox places */
+.li-split { display: flex; align-items: center; }
+.li-split > .li { flex: 1; min-width: 0; }
+.li-split > .icon-btn { flex: none; margin-right: 8px; color: var(--on-surface-variant); }
+.li .lead.local { background: var(--tertiary-container); color: var(--on-tertiary-container); }
+.local-tag { display: inline-block; padding: 0 6px; border-radius: 6px; font-size: 11px; line-height: 16px; font-weight: 600;
+  letter-spacing: 0.3px; background: var(--tertiary-container); color: var(--on-tertiary-container); vertical-align: 1px; }

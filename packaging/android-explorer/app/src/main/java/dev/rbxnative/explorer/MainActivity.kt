@@ -352,16 +352,27 @@ class MainActivity : Activity() {
     private fun recentList(): JSONArray =
         runCatching { JSONArray(prefs.getString("recents", "[]")) }.getOrDefault(JSONArray())
 
-    private fun remember(uri: Uri, name: String, size: Long) {
-        val id = uri.toString()
+    private fun remember(uri: Uri, name: String, size: Long) =
+        rememberEntry(JSONObject().put("id", uri.toString()).put("name", name).put("size", size))
+
+    /**
+     * A place from the account goes into the recent list too: tapping it
+     * downloads it again (or offers its local copy) — the page handles ids
+     * of this form itself.
+     */
+    private fun rememberPlace(universe: String, place: String, name: String, size: Long) = rememberEntry(
+        JSONObject()
+            .put("id", "roblox:$universe:$place")
+            .put("name", name)
+            .put("size", size)
+            .put("universe", universe)
+            .put("place", place),
+    )
+
+    private fun rememberEntry(entry: JSONObject) {
+        val id = entry.optString("id")
         val next = JSONArray()
-        next.put(
-            JSONObject()
-                .put("id", id)
-                .put("name", name)
-                .put("size", size)
-                .put("time", System.currentTimeMillis()),
-        )
+        next.put(entry.put("time", System.currentTimeMillis()))
         val old = recentList()
         for (i in 0 until old.length()) {
             val item = old.optJSONObject(i) ?: continue
@@ -369,6 +380,51 @@ class MainActivity : Activity() {
         }
         prefs.edit().putString("recents", next.toString()).apply()
         js("rbxRecentsChanged()")
+    }
+
+    // ---- local copies of Roblox places -------------------------------------
+
+    private val localSaves by lazy { LocalSaves(java.io.File(filesDir, "local")) }
+
+    private fun localChanged() = js("window.rbxLocalChanged && rbxLocalChanged()")
+
+    private fun localSave(universe: String, place: String, name: String, bytes: ByteArray) {
+        io.execute {
+            val result = runCatching { localSaves.save(universe, place, name, bytes) }
+            localChanged()
+            result.fold(
+                onSuccess = { js("rbxLocalSaved(true, '')") },
+                onFailure = {
+                    Log.w(TAG, "local save $place", it)
+                    js("rbxLocalSaved(false, ${quote(it.message ?: it.toString())})")
+                },
+            )
+        }
+    }
+
+    private fun localOpen(universe: String, place: String) {
+        io.execute {
+            val result = runCatching { localSaves.read(place) }
+            runOnUiThread {
+                result.fold(
+                    onSuccess = { (info, bytes) ->
+                        val name = info.optString("name").ifEmpty { "$place.rbxl" }
+                        val owner = info.optString("universe").ifEmpty { universe }
+                        current = bytes
+                        currentUri = null
+                        rememberPlace(owner, place, name, bytes.size.toLong())
+                        js("rbxOpenCloud(${quote(name)}, ${quote(owner)}, ${quote(place)}, true)")
+                    },
+                    onFailure = {
+                        Log.w(TAG, "local open $place", it)
+                        localChanged()
+                        js(
+                            "rbxOpenFailed(${quote(L.t("Не удалось открыть локальную копию: ${it.message}", "Couldn't open the local copy: ${it.message}"))})",
+                        )
+                    },
+                )
+            }
+        }
     }
 
     private fun forget(id: String) {
@@ -711,7 +767,8 @@ class MainActivity : Activity() {
                         current = bytes
                         // Not a file: "save" goes back to Roblox, never over a file.
                         currentUri = null
-                        js("rbxOpenCloud(${quote(name)}, ${quote(universe)}, ${quote(place)})")
+                        rememberPlace(universe, place, name, bytes.size.toLong())
+                        js("rbxOpenCloud(${quote(name)}, ${quote(universe)}, ${quote(place)}, false)")
                     },
                     onFailure = {
                         Log.w(TAG, "download $place", it)
@@ -1002,6 +1059,29 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun cloudOpen(universe: String, place: String, name: String) =
             runOnUiThread { this@MainActivity.cloudOpen(universe, place, name) }
+
+        /** The local copies of Roblox places, as JSON (see [LocalSaves]). */
+        @JavascriptInterface
+        fun localSaves(): String = this@MainActivity.localSaves.list().toString()
+
+        /** Keeps what `saveBegin`/`saveChunk` staged as [place]'s local copy. */
+        @JavascriptInterface
+        fun localSave(universe: String, place: String, name: String) {
+            val bytes = saveBuffer.toByteArray()
+            saveBuffer = ByteArrayOutputStream()
+            this@MainActivity.localSave(universe, place, name, bytes)
+        }
+
+        @JavascriptInterface
+        fun localOpen(universe: String, place: String) = runOnUiThread { this@MainActivity.localOpen(universe, place) }
+
+        @JavascriptInterface
+        fun localDiscard(place: String) {
+            io.execute {
+                this@MainActivity.localSaves.discard(place)
+                localChanged()
+            }
+        }
 
         /** Uploads what `saveBegin`/`saveChunk` staged. */
         @JavascriptInterface

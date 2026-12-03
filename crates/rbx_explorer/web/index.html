@@ -173,6 +173,18 @@ window.rbxHost = {
     }
   },
 
+  // Local copies of Roblox places, kept by the app until the place is
+  // saved to Roblox (see crates/rbx_explorer/src/local.rs).
+  localAvailable() { return !!android?.localSave; },
+  localSaves() { return android?.localSaves ? android.localSaves() : "[]"; },
+  localSave(universe, place, name, view) {
+    if (!android?.localSave) return;
+    stage(view.slice());
+    android.localSave(universe, place, name);
+  },
+  localOpen(universe, place) { android?.localOpen?.(universe, place); },
+  localDiscard(place) { android?.localDiscard?.(place); },
+
   // GitHub projects: Git, GitHub, Rojo and Wally run in the Windows app
   // (see crates/rbx_explorer/src/git.rs); elsewhere the state says
   // "unavailable".
@@ -229,6 +241,8 @@ window.rbxSaved = (ok, name, message, writable) =>
 window.rbxBack = () => app.rbx_back();
 window.rbxRecentsChanged = () => app.rbx_recents_changed();
 window.rbxCloudChanged = () => app.rbx_cloud_changed();
+window.rbxLocalChanged = () => app.rbx_local_changed();
+window.rbxLocalSaved = (ok, message) => app.rbx_local_saved(!!ok, String(message || ""));
 // GitHub projects (the Windows app).
 window.rbxGitChanged = () => app.rbx_git_changed();
 window.rbxGitLog = (line) => app.rbx_git_log(String(line));
@@ -239,14 +253,15 @@ window.rbxProjectCreated = (name) => app.rbx_project_created(String(name));
 window.rbxCloudUploaded = (ok, version, message, notesError) =>
   app.rbx_cloud_uploaded(!!ok, Number(version) || 0, message || "", notesError || "");
 // A downloaded place is waiting at /doc/current.
-window.rbxOpenCloud = async (name, universe, place) => {
+// `local`: the place's local copy rather than a download.
+window.rbxOpenCloud = async (name, universe, place, local) => {
   app.rbx_loading(name);
   try {
     const response = await fetch("/doc/current?" + Date.now());
     if (!response.ok) throw new Error(response.status + " " + response.statusText);
     const bytes = new Uint8Array(await response.arrayBuffer());
     setTimeout(() => {
-      try { app.rbx_open_cloud(name, bytes, String(universe), String(place)); }
+      try { app.rbx_open_cloud(name, bytes, String(universe), String(place), !!local); }
       catch (err) { app.rbx_open_failed(String(err)); }
     }, 40);
   } catch (err) {
