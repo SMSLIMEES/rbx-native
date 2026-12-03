@@ -1,0 +1,229 @@
+name: android-explorer
+
+# Builds RobloxExplorer for Android: the wasm build of `crates/rbx_explorer`
+# (hierarchy, properties and a script editor for .rbxl/.rbxm/.rbxlx/.rbxmx,
+# no 3D) wrapped in the Kotlin app under `packaging/android-explorer`. Like
+# `android.yml`, this workflow is the build: a green run leaves installable
+# APKs in its artifacts.
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - "crates/rbx_explorer/**"
+      - "crates/rbx_dom/**"
+      - "crates/rbx_binary/**"
+      - "crates/rbx_xml/**"
+      - "crates/rbx_reflection/**"
+      - "assets/API-Dump.json"
+      - "assets/reflection-defaults.json"
+      - "packaging/android-explorer/**"
+      - "scripts/build-explorer.sh"
+      - "scripts/fetch-luau-tools.mjs"
+      - "packaging/luau-wasm/**"
+      - ".github/workflows/luau-wasm.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android-explorer.yml"
+  pull_request:
+    paths:
+      - "crates/rbx_explorer/**"
+      - "crates/rbx_dom/**"
+      - "crates/rbx_binary/**"
+      - "crates/rbx_xml/**"
+      - "crates/rbx_reflection/**"
+      - "assets/API-Dump.json"
+      - "assets/reflection-defaults.json"
+      - "packaging/android-explorer/**"
+      - "scripts/build-explorer.sh"
+      - "scripts/fetch-luau-tools.mjs"
+      - "packaging/luau-wasm/**"
+      - ".github/workflows/luau-wasm.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android-explorer.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: android-explorer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false
+
+jobs:
+  # Luau's type checker and Lua's parser, for WebAssembly (cached).
+  luau-wasm:
+    uses: ./.github/workflows/luau-wasm.yml
+    permissions:
+      contents: read
+
+  apk:
+    needs: luau-wasm
+    name: build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # `contents: write` only for the "latest build" release below.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-explorer-wasm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # compileSdk 35 and the build-tools AGP 8.7 wants.
+          packages: >-
+            platforms;android-35
+            build-tools;35.0.0
+            platform-tools
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # A CLI whose version matches the `wasm-bindgen` crate in Cargo.lock:
+      # the generated glue and the module refuse to pair otherwise.
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p}' Cargo.lock)
+          echo "wasm-bindgen $version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - name: Take the checkers
+        uses: actions/download-artifact@v4
+        with:
+          name: luau-wasm
+          path: target/luau-wasm/out
+
+      - name: Build the explorer for the browser
+        run: ./scripts/build-explorer.sh
+
+      # Each build's versionCode is above the last one's, so Android takes it
+      # as an update. Offset to stay above every earlier build (they were
+      # all versionCode 1). Expressions have no arithmetic: the shell adds.
+      - name: Number the build
+        run: echo "VERSION_CODE=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_ENV"
+
+      - name: Assemble the APK
+        working-directory: packaging/android-explorer
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --console=plain assembleDebug assembleRelease 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+
+      # A failed build's log is only visible to someone signed in to the web UI,
+      # and this one is being written from a sandbox that cannot read it: fold
+      # the interesting part into an annotation the API serves.
+      - name: Explain a failed build
+        if: failure()
+        run: |
+          log="$RUNNER_TEMP/gradle.log"
+          [ -f "$log" ] || exit 0
+          {
+            echo "### Gradle"
+            echo '```'
+            grep -E "^e: |^w: .*(error|warning)|FAILURE|What went wrong|^\* Try|Caused by|error:|Execution failed" "$log" | head -n 40
+            echo '```'
+            echo "### Tail"
+            echo '```'
+            tail -n 40 "$log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^e: |error:|Execution failed|What went wrong" "$log" | head -n 5 | while read -r line; do
+            echo "::error title=Gradle::$line"
+          done
+
+      # An unsigned release APK will not install, and Android installs an
+      # update only when it is signed with the same key as the installed
+      # app. So every build is signed with the one key kept in the repo,
+      # `packaging/android-explorer/signing/rbx-explorer.p12` (password
+      # `rbxexplorer`), unless the repo has its own in the secrets
+      # EXPLORER_KEYSTORE_B64 / EXPLORER_KEYSTORE_PASSWORD.
+      - name: Sign the release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.EXPLORER_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.EXPLORER_KEYSTORE_PASSWORD }}
+        run: |
+          keystore=packaging/android-explorer/signing/rbx-explorer.p12
+          password=rbxexplorer
+          if [ -n "$KEYSTORE_B64" ]; then
+            keystore="$RUNNER_TEMP/secret.p12"
+            echo "$KEYSTORE_B64" | base64 -d > "$keystore"
+            password="$KEYSTORE_PASSWORD"
+          fi
+          unsigned=$(ls packaging/android-explorer/app/build/outputs/apk/release/*-unsigned.apk)
+          signed="packaging/android-explorer/app/build/outputs/apk/release/rbx-explorer-ci-release.apk"
+          # `setup-android` puts build-tools on PATH, but not every image does.
+          signer=$(command -v apksigner || \
+            ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$signer" sign --ks "$keystore" --ks-type PKCS12 --ks-pass "pass:$password" \
+            --out "$signed" "$unsigned"
+          rm "$unsigned"
+          "$signer" verify --print-certs "$signed" | head -n 3
+          aapt=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -n 1)
+          "$aapt" dump badging "$signed" | head -n 1
+
+      # An APK that installs but cannot start the page is the failure mode
+      # this catches: the wasm bundle and the page have to be inside it, and
+      # the page has to have come from the same build the wasm did.
+      - name: The APK holds the explorer
+        run: |
+          apk=packaging/android-explorer/app/build/outputs/apk/debug/app-debug.apk
+          unzip -l "$apk" | tee "$RUNNER_TEMP/apk.txt"
+          for want in assets/web/index.html assets/web/style.css assets/web/pkg/JetBrainsMono-Regular.ttf assets/web/pkg/rbx_explorer.js \
+                      assets/web/pkg/rbx_explorer_bg.wasm assets/web/luau.js assets/web/pkg/luau/luau-check.wasm \
+                      assets/web/pkg/luau/lua-check.wasm assets/web/pkg/luau/roblox.d.luau \
+                      assets/web/pkg/luau/stylua.js assets/web/pkg/luau/stylua_lib_bg.wasm AndroidManifest.xml; do
+            grep -q " $want\$" "$RUNNER_TEMP/apk.txt" \
+              || { echo "::error::$want is missing from the APK"; exit 1; }
+          done
+          wasm=$(unzip -p "$apk" assets/web/pkg/rbx_explorer_bg.wasm | wc -c)
+          echo "wasm module: $wasm bytes"
+          [ "$wasm" -gt 1000000 ] || { echo "::error::the wasm module looks empty"; exit 1; }
+          if unzip -l "$apk" | grep -qi "assets/web/pkg/.*\.ts\$"; then
+            echo "::warning::wasm-bindgen emitted typescript, which the page does not use"
+          fi
+
+      # Both build types: `debug` for `adb install`, the signed `release` for
+      # sharing a file with someone who has no ADB.
+      - name: Upload the APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: rbx-explorer-android-${{ github.sha }}
+          path: |
+            packaging/android-explorer/app/build/outputs/apk/debug/*.apk
+            packaging/android-explorer/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # An artifact is a zip behind a GitHub login, awkward to get onto a
+      # phone. The signed APK also goes to one rolling pre-release,
+      # `explorer-latest`, whose download link stays the same build after
+      # build: open it on the phone, tap the .apk, install.
+      - name: Publish the latest build
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          apk="$RUNNER_TEMP/RobloxExplorer.apk"
+          cp packaging/android-explorer/app/build/outputs/apk/release/rbx-explorer-ci-release.apk "$apk"
+          # The old file name too, so links shared before the rename work.
+          cp "$apk" "$RUNNER_TEMP/RBX-Explorer.apk"
+          gh release delete explorer-latest --cleanup-tag --yes || true
+          gh release create explorer-latest "$apk" "$RUNNER_TEMP/RBX-Explorer.apk" \
+            --prerelease --target "$TARGET" \
+            --title "RobloxExplorer для Android — последняя сборка" \
+            --notes "Версия 0.3.$VERSION_CODE из ${TARGET:0:7}. Откройте эту страницу на телефоне, нажмите RobloxExplorer.apk и установите (Android попросит разрешить установку из браузера). Новая сборка ставится поверх старой как обновление: файлы, вход и настройки сохраняются. Версия для Windows 11 — в релизе explorer-windows-latest. / Version 0.3.$VERSION_CODE from ${TARGET:0:7}. Open this page on your phone, tap RobloxExplorer.apk and install; it updates the installed app in place. The Windows 11 build is in the explorer-windows-latest release."

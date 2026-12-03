@@ -1,0 +1,37 @@
+# RobloxExplorer for Windows 11: the wasm build of `crates/rbx_explorer`
+# in a WebView2 window (wry + tao). Not part of the repository workspace:
+# its dependencies (WebView2 bindings, native dialogs) are Windows-only and
+# it is built by `.github/workflows/windows-explorer.yml` after the wasm
+# module, whose files it embeds.
+[package]
+name = "robloxexplorer-windows"
+version = "0.3.0"
+edition = "2021"
+publish = false
+description = "RobloxExplorer: browse and edit Roblox places and models"
+license = "MIT"
+
+[[bin]]
+name = "RobloxExplorer"
+path = "src/main.rs"
+
+[dependencies]
+wry = "0.58"
+tao = "0.38"
+rfd = "0.15"
+serde_json = "1"
+base64 = "0.22"
+miniz_oxide = "0.8"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# Its own workspace root, so the repository's workspace leaves it alone.
+[workspace]

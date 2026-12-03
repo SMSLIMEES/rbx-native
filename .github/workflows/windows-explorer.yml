@@ -1,0 +1,150 @@
+name: windows-explorer
+
+# Builds RobloxExplorer for Windows 11: the wasm build of
+# `crates/rbx_explorer` embedded in the WebView2 host under
+# `packaging/windows-explorer`. A green run on a branch of this repository
+# publishes the exe to the rolling pre-release `explorer-windows-latest`.
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - "crates/rbx_explorer/**"
+      - "crates/rbx_dom/**"
+      - "crates/rbx_binary/**"
+      - "crates/rbx_xml/**"
+      - "crates/rbx_reflection/**"
+      - "assets/API-Dump.json"
+      - "assets/reflection-defaults.json"
+      - "packaging/windows-explorer/**"
+      - "packaging/icons/**"
+      - "scripts/build-explorer.sh"
+      - "scripts/fetch-luau-tools.mjs"
+      - "packaging/luau-wasm/**"
+      - ".github/workflows/luau-wasm.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows-explorer.yml"
+  pull_request:
+    paths:
+      - "crates/rbx_explorer/**"
+      - "crates/rbx_dom/**"
+      - "crates/rbx_binary/**"
+      - "crates/rbx_xml/**"
+      - "crates/rbx_reflection/**"
+      - "assets/API-Dump.json"
+      - "assets/reflection-defaults.json"
+      - "packaging/windows-explorer/**"
+      - "packaging/icons/**"
+      - "scripts/build-explorer.sh"
+      - "scripts/fetch-luau-tools.mjs"
+      - "packaging/luau-wasm/**"
+      - ".github/workflows/luau-wasm.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows-explorer.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-explorer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Luau's type checker and Lua's parser, for WebAssembly (cached).
+  luau-wasm:
+    uses: ./.github/workflows/luau-wasm.yml
+    permissions:
+      contents: read
+
+  exe:
+    needs: luau-wasm
+    name: build Windows exe
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-explorer
+          workspaces: |
+            . -> target
+            packaging/windows-explorer -> target
+
+      # The CLI's version must match the `wasm-bindgen` crate in Cargo.lock.
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p}' Cargo.lock)
+          echo "wasm-bindgen $version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - name: Take the checkers
+        uses: actions/download-artifact@v4
+        with:
+          name: luau-wasm
+          path: target/luau-wasm/out
+
+      - name: Build the explorer page
+        run: ./scripts/build-explorer.sh
+
+      - name: Number the build
+        run: echo "BUILD=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_ENV"
+
+      - name: Build the Windows host
+        working-directory: packaging/windows-explorer
+        run: |
+          set -o pipefail
+          cargo build --release 2>&1 | tee "$RUNNER_TEMP/cargo.log"
+
+      # Failed logs are only visible signed in: fold the errors into
+      # annotations the API serves.
+      - name: Explain a failed build
+        if: failure()
+        run: |
+          log="$RUNNER_TEMP/cargo.log"
+          [ -f "$log" ] || exit 0
+          grep -E -A6 "^error" "$log" | head -n 60 | tr '\n' ' ' | fold -w 900 | head -n 8 | while read -r line; do
+            echo "::error title=cargo::$line"
+          done
+
+      - name: Package
+        run: |
+          out="$RUNNER_TEMP/RobloxExplorer"
+          mkdir -p "$out"
+          cp packaging/windows-explorer/target/release/RobloxExplorer.exe "$out/"
+          cp packaging/windows-explorer/README.md "$out/README.md"
+          cp assets/fonts/OFL-JetBrainsMono.txt "$out/"
+          (cd "$RUNNER_TEMP" && 7z a -tzip RobloxExplorer-windows.zip RobloxExplorer >/dev/null)
+          ls -la "$out" "$RUNNER_TEMP/RobloxExplorer-windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robloxexplorer-windows-${{ github.sha }}
+          path: ${{ runner.temp }}/RobloxExplorer/
+          if-no-files-found: error
+
+      - name: Publish the latest build
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          gh release delete explorer-windows-latest --cleanup-tag --yes || true
+          gh release create explorer-windows-latest \
+            "$RUNNER_TEMP/RobloxExplorer/RobloxExplorer.exe" \
+            "$RUNNER_TEMP/RobloxExplorer-windows.zip" \
+            --prerelease --target "$TARGET" \
+            --title "RobloxExplorer для Windows 11 — последняя сборка" \
+            --notes "Версия 0.3.$BUILD из ${TARGET:0:7}. Скачайте RobloxExplorer.exe и запустите — установка не нужна (нужен WebView2, он уже есть в Windows 11). Windows SmartScreen может предупредить о неизвестном издателе: «Подробнее» → «Выполнить в любом случае». Файлы .rbxl/.rbxm/.rbxlx/.rbxmx можно перетащить в окно или открыть через «Открыть с помощью». / Version 0.3.$BUILD from ${TARGET:0:7}. Download RobloxExplorer.exe and run it — no install needed (WebView2 ships with Windows 11)."

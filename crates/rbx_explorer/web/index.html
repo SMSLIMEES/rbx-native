@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="ru" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, interactive-widget=resizes-content">
+<meta name="theme-color" content="#f7fbf1">
+<title>RobloxExplorer</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 960 960'%3E%3Cdefs%3E%3CclipPath id='c'%3E%3Ccircle cx='480' cy='480' r='324'/%3E%3C/clipPath%3E%3C/defs%3E%3Ccircle cx='480' cy='480' r='400' fill='%235288F1'/%3E%3Ccircle cx='480' cy='480' r='324' fill='%231063C5'/%3E%3Cg clip-path='url%28%23c%29'%3E%3Cpath fill='%2333DE59' d='M 774 234 C 765 236, 760 240, 736 263 C 714 285, 702 294, 682 305 C 669 312, 660 315, 640 320 C 601 330, 580 348, 579 374 C 578 399, 592 410, 630 417 C 671 424, 682 430, 716 464 C 756 502, 760 504, 815 505 C 876 505, 879 503, 880 455 C 880 423, 879 418, 870 401 C 862 384, 861 381, 860 360 C 859 340, 857 334, 851 322 C 848 318, 843 307, 839 300 C 832 285, 829 282, 810 258 C 790 235, 785 232, 774 234 M 116 325 C 106 329, 101 338, 100 359 C 99 379, 98 384, 90 400 C 76 427, 75 530, 88 555 C 96 572, 97 574, 99 581 C 99 584, 100 590, 100 594 C 100 614, 103 627, 110 640 C 113 644, 118 653, 121 660 C 128 675, 130 677, 141 691 C 152 704, 154 707, 160 720 C 170 742, 211 785, 228 791 C 245 796, 261 786, 287 754 C 307 728, 323 717, 363 696 C 390 683, 433 667, 470 656 C 526 640, 542 626, 538 596 C 533 562, 517 556, 405 542 C 319 532, 307 528, 295 510 C 280 487, 292 465, 327 454 C 367 441, 380 413, 357 390 C 344 377, 283 365, 209 360 C 192 359, 190 358, 177 350 C 172 346, 164 342, 159 340 C 154 338, 146 334, 139 331 C 127 324, 122 323, 116 325'/%3E%3Cpath fill='%23FFFFFF' d='M 424 81 C 397 85, 378 117, 388 143 C 388 146, 392 153, 395 160 C 402 174, 403 177, 408 201 C 411 217, 411 232, 409 242 C 409 245, 407 254, 405 262 C 395 307, 404 338, 430 351 C 449 360, 462 355, 486 326 C 519 286, 537 273, 577 261 C 623 248, 643 231, 664 189 C 685 147, 684 135, 653 118 C 624 102, 624 102, 599 100 C 579 99, 573 98, 561 90 C 551 85, 545 82, 536 81 C 528 80, 433 80, 424 81 M 584 482 C 571 485, 559 496, 544 519 C 525 548, 524 554, 532 575 C 542 598, 541 614, 530 628 C 520 640, 510 645, 469 657 C 458 660, 443 665, 436 668 C 429 671, 417 675, 409 678 C 354 697, 311 723, 288 753 C 284 759, 278 767, 275 770 C 255 794, 267 821, 303 841 C 310 844, 320 850, 325 852 C 335 858, 341 859, 363 860 C 381 861, 387 863, 399 870 C 417 880, 419 880, 481 880 C 543 880, 541 880, 565 868 C 575 862, 580 861, 600 860 C 651 857, 669 832, 650 794 C 646 785, 641 774, 639 770 C 637 766, 633 759, 631 754 C 623 739, 622 739, 623 670 C 623 600, 622 604, 631 567 C 638 540, 640 530, 638 519 C 634 492, 609 475, 584 482'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<style>
+  @font-face { font-family: "JetBrains Mono"; src: url(pkg/JetBrainsMono-Regular.ttf) format("truetype"); font-display: block; }
+  #boot { position: fixed; inset: 0; display: grid; place-items: center; color: var(--on-surface-variant); }
+</style>
+<script>
+  // Before first paint: the theme the app will pick, so a dark phone does
+  // not flash a light page while the module loads.
+  (function () {
+    var pref = null;
+    try { pref = localStorage.getItem("theme"); } catch (e) {}
+    var dark = pref === "dark" || (pref !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    // The language picked in settings, else the system's: Russian for
+    // Russian and its neighbours' locales, English for everyone else.
+    var lang = null, css = "", look = null;
+    try { lang = localStorage.getItem("lang"); css = localStorage.getItem("look-css") || ""; look = localStorage.getItem("style"); } catch (e) {}
+    // The program's style (settings): Material, Fluent, Studio or IDE.
+    document.documentElement.dataset.style = /^(fluent|studio|ide)$/.test(look || "") ? look : "material";
+    if (!lang) {
+      var sys = (navigator.language || "en").toLowerCase();
+      lang = /^(ru|uk|be|kk|ky|uz|tg|hy|az|ka)\b/.test(sys) ? "ru" : "en";
+    }
+    document.documentElement.lang = lang;
+    // Custom colours (settings), as CSS that overrides style.css.
+    var style = document.createElement("style");
+    style.id = "look-css";
+    style.textContent = css;
+    document.head.appendChild(style);
+  })();
+</script>
+</head>
+<body>
+<div class="app" id="app"><div id="boot"><svg class="spinner" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20"/></svg></div></div>
+<div id="overlay"></div>
+<div id="snack"></div>
+<input type="file" id="file" accept=".rbxl,.rbxm,.rbxlx,.rbxmx,.lua,.luau" hidden>
+<script type="module">
+// `window.rbxHost`: what only the page (or the Android app around it) can
+// do. The wasm module calls these; see `crates/rbx_explorer/src/web/mod.rs`.
+//
+// On Android the `Android` bridge (packaging/android-explorer, MainActivity)
+// opens the system picker, writes files through the Storage Access
+// Framework and keeps the recent list; in a plain browser a file input and
+// a download stand in.
+import init, * as app from "./pkg/rbx_explorer.js";
+import * as luau from "./luau.js";
+
+const android = window.Android || null;
+const fileInput = document.getElementById("file");
+
+function deliver(name, bytes, writable) {
+  app.rbx_loading(name);
+  // Let the spinner paint before the parse blocks the thread.
+  setTimeout(() => {
+    try { app.rbx_open(name, bytes, writable); }
+    catch (err) { app.rbx_open_failed(String(err)); }
+  }, 40);
+}
+
+// Hands bytes to the Android app: the bridge only carries strings, so
+// base64 in chunks the app stages until the call that uses them.
+function stage(bytes) {
+  android.saveBegin();
+  const chunk = 3 * 256 * 1024;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    android.saveChunk(toBase64(bytes.subarray(i, i + chunk)));
+  }
+}
+
+function toBase64(bytes) {
+  let out = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    out += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  return btoa(out);
+}
+
+window.rbxHost = {
+  pick() {
+    if (android) android.pick();
+    // Deferred: a synthetic click inside the app's own click handler would
+    // re-enter it.
+    else setTimeout(() => fileInput.click(), 0);
+  },
+  save(name, view, overwrite) {
+    const bytes = view.slice();
+    if (android) {
+      stage(bytes);
+      android.saveCommit(name, overwrite);
+      return;
+    }
+    // Later, not from inside this call: the wasm app is still busy saving,
+    // and the link's click would reach its click listener mid-click.
+    setTimeout(() => {
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      app.rbx_saved(true, name, "", false);
+    }, 0);
+  },
+  recents() {
+    return android ? android.recents() : "[]";
+  },
+  openRecent(id) {
+    if (android) android.openRecent(id);
+  },
+  setBars(dark) {
+    const surface = getComputedStyle(document.documentElement).getPropertyValue("--surface").trim()
+      || (dark ? "#10140f" : "#f7fbf1");
+    document.querySelector('meta[name="theme-color"]').content = surface;
+    if (android?.setBarsColor) android.setBarsColor(dark, surface);
+    else if (android) android.setBars(dark);
+  },
+  copy(text) {
+    if (android) { android.copy(text); return; }
+    navigator.clipboard?.writeText(text).catch(() => {});
+  },
+  exit() {
+    if (android) android.exit();
+  },
+  isApp() {
+    return !!android;
+  },
+  setLang(code) {
+    android?.setLang?.(code);
+  },
+  openUrl(url) {
+    if (android) android.openUrl(url);
+    else setTimeout(() => open(url, "_blank", "noopener"), 0);
+  },
+
+  // The Roblox accounts. Only the Android app can reach Roblox's servers
+  // (a page cannot: they do not allow cross-origin calls), and only it
+  // holds the keys and sign-ins; the page sees the summary in `cloudState`.
+  cloudState() {
+    return android?.cloudState ? android.cloudState() : "{}";
+  },
+  cloudConnect(key) { android?.cloudConnect(key); },
+  cloudDisconnect() { android?.cloudDisconnect(); },
+  cloudRefresh() { android?.cloudRefresh(); },
+  cloudAddPlace(place) { android?.cloudAddPlace(place); },
+  cloudOpen(universe, place, name) { android?.cloudOpen(universe, place, name); },
+  // Several accounts: sign in on roblox.com (the app's own login window),
+  // a pasted .ROBLOSECURITY cookie, switching, and a group's games.
+  cloudLogin() { android?.cloudLogin?.(); },
+  cloudConnectCookie(cookie) { android?.cloudConnectCookie?.(cookie); },
+  cloudSwitch(id) { android?.cloudSwitch?.(id); },
+  cloudGroup(id) { android?.cloudGroup?.(id); },
+  // A sign-in's own API key, for saving without publishing.
+  cloudAttachKey(key) { android?.cloudAttachKey?.(key); },
+  cloudDetachKey() { android?.cloudDetachKey?.(); },
+  // `title`/`notes`: the new version's name and notes, when not empty.
+  cloudUpload(universe, place, view, xml, publish, title, notes) {
+    if (!android) return;
+    stage(view.slice());
+    if ((title || notes) && android.cloudUploadNotes) {
+      android.cloudUploadNotes(universe, place, xml, publish, title, notes);
+    } else {
+      android.cloudUpload(universe, place, xml, publish);
+    }
+  },
+
+  // Local copies of Roblox places, kept by the app until the place is
+  // saved to Roblox (see crates/rbx_explorer/src/local.rs).
+  localAvailable() { return !!android?.localSave; },
+  localSaves() { return android?.localSaves ? android.localSaves() : "[]"; },
+  localSave(universe, place, name, view) {
+    if (!android?.localSave) return;
+    stage(view.slice());
+    android.localSave(universe, place, name);
+  },
+  localOpen(universe, place) { android?.localOpen?.(universe, place); },
+  localDiscard(place) { android?.localDiscard?.(place); },
+
+  // GitHub projects: Git, GitHub, Rojo and Wally run in the Windows app
+  // (see crates/rbx_explorer/src/git.rs); elsewhere the state says
+  // "unavailable".
+  gitState() {
+    return android?.gitState ? android.gitState() : "{}";
+  },
+  gitCall(cmd, arg) { android?.gitCall?.(cmd, arg); },
+  // "create"/"adopt": the place's bytes go with it.
+  gitCreate(view, options) {
+    if (!android?.gitCall) return;
+    stage(view.slice());
+    android.gitCall("create", options);
+  },
+};
+// Type checking and formatting (web/luau.js).
+luau.install(window.rbxHost, app);
+
+fileInput.addEventListener("change", async () => {
+  const file = fileInput.files[0];
+  fileInput.value = "";
+  if (!file) return;
+  app.rbx_loading(file.name);
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    deliver(file.name, bytes, false);
+  } catch (err) {
+    app.rbx_open_failed(String(err));
+  }
+});
+
+// Drag and drop on a desktop browser.
+addEventListener("dragover", (event) => event.preventDefault());
+addEventListener("drop", async (event) => {
+  event.preventDefault();
+  const file = event.dataTransfer?.files?.[0];
+  if (file) deliver(file.name, new Uint8Array(await file.arrayBuffer()), false);
+});
+
+// Calls from the Android app.
+window.rbxOpenFromHost = async (name, writable) => {
+  app.rbx_loading(name);
+  try {
+    const response = await fetch("/doc/current?" + Date.now());
+    if (!response.ok) throw new Error(response.status + " " + response.statusText);
+    deliver(name, new Uint8Array(await response.arrayBuffer()), !!writable);
+  } catch (err) {
+    app.rbx_open_failed(String(err));
+  }
+};
+window.rbxLoading = (name) => app.rbx_loading(name);
+window.rbxOpenFailed = (message) => app.rbx_open_failed(message);
+window.rbxSaved = (ok, name, message, writable) =>
+  app.rbx_saved(!!ok, name || "", message || "", !!writable);
+window.rbxBack = () => app.rbx_back();
+window.rbxRecentsChanged = () => app.rbx_recents_changed();
+window.rbxCloudChanged = () => app.rbx_cloud_changed();
+window.rbxLocalChanged = () => app.rbx_local_changed();
+window.rbxLocalSaved = (ok, message) => app.rbx_local_saved(!!ok, String(message || ""));
+// GitHub projects (the Windows app).
+window.rbxGitChanged = () => app.rbx_git_changed();
+window.rbxGitLog = (line) => app.rbx_git_log(String(line));
+window.rbxGitDone = (kind, line) => app.rbx_git_done(String(kind), String(line));
+window.rbxProjectFiles = (json) => app.rbx_project_files(String(json));
+window.rbxProjectCreated = (name) => app.rbx_project_created(String(name));
+// `notesError`: why the version's notes weren't saved (the upload was).
+window.rbxCloudUploaded = (ok, version, message, notesError) =>
+  app.rbx_cloud_uploaded(!!ok, Number(version) || 0, message || "", notesError || "");
+// A downloaded place is waiting at /doc/current.
+// `local`: the place's local copy rather than a download.
+window.rbxOpenCloud = async (name, universe, place, local) => {
+  app.rbx_loading(name);
+  try {
+    const response = await fetch("/doc/current?" + Date.now());
+    if (!response.ok) throw new Error(response.status + " " + response.statusText);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    setTimeout(() => {
+      try { app.rbx_open_cloud(name, bytes, String(universe), String(place), !!local); }
+      catch (err) { app.rbx_open_failed(String(err)); }
+    }, 40);
+  } catch (err) {
+    app.rbx_open_failed(String(err));
+  }
+};
+
+// The code font must be in before the editor measures a character.
+try { await document.fonts.load('13px "JetBrains Mono"'); } catch (err) {}
+await init();
+// `?demo=<url>` opens a file straight away (handy for screenshots/tests).
+const demo = new URLSearchParams(location.search).get("demo");
+if (demo) {
+  const response = await fetch(demo);
+  deliver(demo.split("/").pop(), new Uint8Array(await response.arrayBuffer()), false);
+}
+android?.ready();
+</script>
+</body>
+</html>

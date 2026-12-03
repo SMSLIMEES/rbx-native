@@ -1,0 +1,75 @@
+name: luau-wasm
+
+# Builds the script editor's checkers for WebAssembly from the official
+# sources: Luau 0.746's type checker and Lua 5.5.1's parser (see
+# packaging/luau-wasm). The Android and Windows builds call this and take
+# its output as the artifact `luau-wasm`; it only compiles when
+# packaging/luau-wasm changed (the output is cached by those files' hash).
+on:
+  workflow_call:
+  workflow_dispatch:
+
+env:
+  WASI_SDK_VERSION: "34.0"
+  WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+
+jobs:
+  build:
+    name: build Luau and Lua checkers
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore a build of these sources
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: target/luau-wasm/out
+          key: luau-wasm-${{ env.WASI_SDK_VERSION }}-${{ hashFiles('packaging/luau-wasm/**') }}
+
+      # wasi-sdk 33+ ships a C++ library with exceptions, which Luau uses.
+      - name: Install wasi-sdk
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          major="${WASI_SDK_VERSION%%.*}"
+          file="wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${major}/${file}"
+          echo "$WASI_SDK_SHA256  $RUNNER_TEMP/$file" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          tar xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/wasi-sdk" --strip-components=1
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk" >> "$GITHUB_ENV"
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          bash packaging/luau-wasm/build.sh target/luau-wasm/out 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Explain a failed build
+        if: failure()
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          [ -f "$log" ] || exit 0
+          grep -E "error|undefined" "$log" | head -n 20 | while read -r line; do
+            echo "::error title=luau-wasm::$line"
+          done
+
+      # Both load and answer: a module that compiles but cannot check is
+      # what this catches.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Try them
+        run: node packaging/luau-wasm/smoke-test.mjs target/luau-wasm/out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luau-wasm
+          path: target/luau-wasm/out/
+          if-no-files-found: error
+          retention-days: 7

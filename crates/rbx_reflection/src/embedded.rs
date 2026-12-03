@@ -7,7 +7,9 @@ use crate::database::ReflectionDatabase;
 // Keyed off the manifest dir, not the current working directory, so the lookup
 // works identically under `cargo run`, `cargo test`, and once a binary using it
 // is copied elsewhere.
-const API_DUMP_JSON: &str = include_str!(concat!(
+// A `static`, not a `const`: a const is copied into every place that uses
+// it, and this one is 7 MB.
+static API_DUMP_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../assets/API-Dump.json"
 ));
@@ -17,6 +19,13 @@ const DEFAULTS_JSON: &str = include_str!(concat!(
 ));
 
 impl ReflectionDatabase {
+    /// The raw embedded API dump, for a reader that wants more of it than
+    /// this database keeps (functions, events, parameters), such as a
+    /// script editor's autocomplete. Shared, not a second copy.
+    pub fn embedded_dump_json() -> &'static str {
+        API_DUMP_JSON
+    }
+
     /// A copy of [`Self::shared`]: copying the parsed tables costs a
     /// fraction of parsing the 4 MB dump again.
     pub fn embedded() -> Self {
