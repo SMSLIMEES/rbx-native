@@ -41,6 +41,19 @@ pub(super) struct GitView {
     pub commit_after_save: Option<String>,
     /// The size of the place a create/adopt wrote.
     pub created_len: usize,
+    /// The projects folder the create form was last drawn with: a typed
+    /// location survives redraws unless the host's folder changes.
+    pub shown_root: String,
+}
+
+/// The create form's "the project goes to …" line.
+fn update_dest() {
+    let (Some(location), Some(name)) = (dom::input("git-where"), dom::input("git-name")) else {
+        return;
+    };
+    if let Some(dest) = dom::by_id("git-dest") {
+        dest.set_text_content(Some(&git::project_dir(&location.value(), &name.value())));
+    }
 }
 
 pub(super) fn sync_mode() -> SyncMode {
@@ -173,13 +186,18 @@ impl App {
         )
     }
 
-    /// Keeps the form's checkboxes and token across a redraw.
-    fn keep_inputs(&self, draw: impl FnOnce()) {
+    /// Keeps the form's checkboxes, location and token across a redraw.
+    fn keep_inputs(&mut self, draw: impl FnOnce()) {
         let checks: Vec<(&str, Option<bool>)> = ["git-private", "git-rojo", "git-wally"]
             .into_iter()
             .map(|id| (id, dom::input(id).map(|i| i.checked())))
             .collect();
         let token = dom::input("git-token").map(|i| i.value());
+        // A typed location, unless the folder itself changed meanwhile
+        // (picked with the button or in the settings).
+        let location = dom::input("git-where")
+            .map(|i| i.value())
+            .filter(|_| self.git.state.root == self.git.shown_root);
         draw();
         for (id, on) in checks {
             if let (Some(on), Some(input)) = (on, dom::input(id)) {
@@ -189,6 +207,11 @@ impl App {
         if let (Some(token), Some(input)) = (token, dom::input("git-token")) {
             input.set_value(&token);
         }
+        if let (Some(location), Some(input)) = (location, dom::input("git-where")) {
+            input.set_value(&location);
+        }
+        self.git.shown_root = self.git.state.root.clone();
+        update_dest();
     }
 
     pub(super) fn draw_git_pane(&mut self) {
@@ -358,6 +381,12 @@ impl App {
             "git-cancel" => git_call("cancel", ""),
             "git-dismiss" => git_call("dismiss", ""),
             "git-root" => git_call("pickRoot", ""),
+            "git-where-pick" => {
+                let typed = dom::input("git-where")
+                    .map(|i| i.value())
+                    .unwrap_or_default();
+                git_call("pickRoot", typed.trim());
+            }
             "git-mode" => {
                 dom::storage_set("git-sync", SyncMode::from_key(&key).key());
                 self.render();
@@ -454,7 +483,9 @@ impl App {
 
     /// The clone dialog's filter.
     pub(super) fn git_input(&mut self, id: &str) {
-        if id == "git-repo" {
+        if id == "git-name" || id == "git-where" {
+            update_dest();
+        } else if id == "git-repo" {
             let query = dom::input("git-repo")
                 .map(|i| i.value())
                 .unwrap_or_default();
@@ -508,6 +539,12 @@ impl App {
         options["name"] = json!(name.trim());
         options["private"] = json!(private);
         options["dir"] = json!(dir);
+        if !adopt {
+            let location = dom::input("git-where")
+                .map(|i| i.value())
+                .unwrap_or_default();
+            options["root"] = json!(location.trim());
+        }
         self.git.created_len = bytes.len();
         git_create(&bytes, &options.to_string());
     }

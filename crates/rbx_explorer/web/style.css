@@ -1254,6 +1254,10 @@ button.sb-item:hover { background: color-mix(in srgb, currentColor 12%, transpar
 .git-pane .field textarea { min-height: 64px; font-size: 13px; padding: 10px 12px; }
 .git-pane .field textarea:focus { padding: 9px 11px; }
 .git-h { font-size: 11px; font-weight: 600; letter-spacing: .8px; text-transform: uppercase; color: var(--on-surface-variant); margin-top: 4px; }
+.git-where { display: flex; gap: 4px; align-items: center; }
+.git-where .field { flex: 1; min-width: 0; }
+.git-where .icon-btn { flex: none; }
+.git-dest { display: block; color: var(--on-surface); font-family: var(--font-mono); font-size: 12.5px; word-break: break-all; margin-bottom: 4px; }
 .git-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .git-note { color: var(--on-surface-variant); line-height: 1.45; }
 .git-note.warn { color: var(--on-tertiary-container); background: var(--tertiary-container); padding: 8px 10px; border-radius: 8px; }

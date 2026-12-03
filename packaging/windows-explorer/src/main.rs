@@ -1218,19 +1218,17 @@ impl Host {
                 );
             }
             "pickRoot" => {
+                // Starts at what the create form holds, if that exists.
+                let start = scm::parse_root(&arg)
+                    .ok()
+                    .filter(|dir| dir.is_dir())
+                    .unwrap_or_else(|| self.scm.root.clone());
                 let picked = rfd::FileDialog::new()
                     .set_title(self.tr("Папка для проектов", "The folder for projects"))
-                    .set_directory(&self.scm.root)
+                    .set_directory(&start)
                     .pick_folder();
                 if let Some(dir) = picked {
-                    if let Some(config) = &self.config {
-                        let _ = std::fs::create_dir_all(config);
-                        let _ = std::fs::write(
-                            config.join("projects-root.txt"),
-                            dir.display().to_string(),
-                        );
-                    }
-                    self.scm.root = dir;
+                    self.set_root(dir);
                     self.push_scm();
                 }
             }
@@ -1413,7 +1411,19 @@ impl Host {
         }
         let name = text("name");
         let private = flag("private");
-        let root = self.scm.root.clone();
+        let root = match text("root").trim() {
+            "" => self.scm.root.clone(),
+            typed => match scm::parse_root(typed) {
+                Ok(root) => root,
+                Err(error) => {
+                    self.git_log(&error);
+                    self.scm.error = error;
+                    self.push_scm();
+                    return;
+                }
+            },
+        };
+        let remembered = root.clone();
         let busy = format!("{} {name}…", self.tr("Создаю проект", "Making the project"));
         self.scm_task(
             &busy,
@@ -1433,8 +1443,24 @@ impl Host {
                     },
                 )
             },
-            |host, project| host.project_ready(project),
+            move |host, project| {
+                // The folder the project went to is the default from now on.
+                host.set_root(remembered);
+                host.project_ready(project)
+            },
         );
+    }
+
+    /// The folder new projects and clones go to; remembered.
+    fn set_root(&mut self, dir: PathBuf) {
+        if dir == self.scm.root {
+            return;
+        }
+        if let Some(config) = &self.config {
+            let _ = std::fs::create_dir_all(config);
+            let _ = std::fs::write(config.join("projects-root.txt"), dir.display().to_string());
+        }
+        self.scm.root = dir;
     }
 
     /// The open document now lives in `project`'s place file.

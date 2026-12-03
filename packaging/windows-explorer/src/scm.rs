@@ -500,9 +500,77 @@ pub fn default_root() -> PathBuf {
         .join("Roblox Projects")
 }
 
+/// A projects folder the user typed or pasted: Explorer's "Copy as path"
+/// quotes, `%VAR%` and `~` are fine; it has to be a full path
+/// (`D:\\Games`, `\\\\server\\share`).
+pub fn parse_root(text: &str) -> Result<PathBuf, String> {
+    let text = text.trim().trim_matches('"').trim();
+    let mut out = String::new();
+    let mut rest = text;
+    if let Some(after) = rest.strip_prefix('~') {
+        if after.is_empty() || after.starts_with(['\\', '/']) {
+            out.push_str(&std::env::var("USERPROFILE").unwrap_or_default());
+            rest = after;
+        }
+    }
+    while let Some(start) = rest.find('%') {
+        let Some(len) = rest[start + 1..].find('%') else {
+            break;
+        };
+        let var = &rest[start + 1..start + 1 + len];
+        match std::env::var(var) {
+            Ok(value) if !var.is_empty() => {
+                out.push_str(&rest[..start]);
+                out.push_str(&value);
+            }
+            _ => out.push_str(&rest[..start + len + 2]),
+        }
+        rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    let bytes = out.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = out.starts_with("\\\\") && out.len() > 2;
+    let body = if drive { &out[2..] } else { out.as_str() };
+    let bad = body
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | ':') || c < ' ');
+    if !(drive || unc) || bad {
+        return Err(t(
+            &format!("«{text}» — не похоже на папку. Укажите полный путь, например D:\\Roblox, или выберите папку кнопкой."),
+            &format!("“{text}” doesn't look like a folder. Give a full path such as D:\\Roblox, or pick one with the button."),
+        ));
+    }
+    let keep = if drive { 3 } else { 2 };
+    let trimmed = out.trim_end_matches(['\\', '/']);
+    Ok(PathBuf::from(if trimmed.len() < keep {
+        &out[..keep]
+    } else {
+        trimmed
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_typed_roots() {
+        let ok = |s: &str| parse_root(s).unwrap().display().to_string();
+        assert_eq!(ok(r#" "D:\Games\Roblox\" "#), r"D:\Games\Roblox");
+        assert_eq!(ok(r"C:\"), r"C:\");
+        assert_eq!(ok(r"\\nas\share\x"), r"\\nas\share\x");
+        std::env::set_var("RBXT_DIR", r"E:\Work");
+        assert_eq!(ok(r"%RBXT_DIR%\Roblox"), r"E:\Work\Roblox");
+        assert_eq!(ok(r"D:\100%done"), r"D:\100%done");
+        assert!(parse_root("Games").is_err());
+        assert!(parse_root(r"D:\a?b").is_err());
+        assert!(parse_root(r"D:\a:b").is_err());
+        assert!(parse_root("").is_err());
+    }
 
     #[test]
     fn validates_names() {

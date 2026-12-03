@@ -414,7 +414,26 @@ pub fn sign_in(state: &GitState) -> String {
     out
 }
 
-/// Inputs for a new project: the name, private, Rojo, Wally.
+/// Where a new project lands: `location\\name` (Windows separators).
+pub fn project_dir(location: &str, name: &str) -> String {
+    let location = location
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/']);
+    let name = name.trim();
+    let name = if name.is_empty() {
+        tr!("<название>", "<name>")
+    } else {
+        name
+    };
+    if location.is_empty() {
+        name.to_string()
+    } else {
+        format!("{location}\\{name}")
+    }
+}
+
+/// Inputs for a new project: the name, private, Rojo, Wally, the location.
 pub fn create_form(suggested: &str, busy: bool, root: &str) -> String {
     let mut out = String::new();
     let _ = write!(
@@ -460,11 +479,20 @@ pub fn create_form(suggested: &str, busy: bool, root: &str) -> String {
     }
     let _ = write!(
         out,
-        "<div class=\"git-note\">{}</div>",
-        trf!(
-            "Папка: {}\\&lt;название&gt; — плейс, скрипты в src/, README. На GitHub уйдёт первый коммит.",
-            "Folder: {}\\&lt;name&gt; — the place, scripts in src/, a README. The first commit goes to GitHub.",
-            esc(root)
+        "<div class=\"git-where\"><label class=\"field\"><input id=\"git-where\" type=\"text\" autocomplete=\"off\" spellcheck=\"false\" value=\"{}\"><span class=\"lbl\">{}</span></label><button class=\"icon-btn tonal\" data-act=\"git-where-pick\" title=\"{}\" aria-label=\"{}\">{}</button></div>",
+        esc(root),
+        tr!("Где создать", "Location"),
+        tr!("Выбрать папку…", "Pick a folder…"),
+        tr!("Выбрать папку…", "Pick a folder…"),
+        svg(s::FOLDER_OPEN, "i")
+    );
+    let _ = write!(
+        out,
+        "<div class=\"git-note\"><span class=\"git-dest\" id=\"git-dest\">{}</span>{}</div>",
+        esc(&project_dir(root, suggested)),
+        tr!(
+            "Внутри — плейс, скрипты в src/, README. На GitHub уйдёт первый коммит. Выбранная папка запомнится для следующих проектов.",
+            "Inside: the place, scripts in src/, a README. The first commit goes to GitHub. The folder is remembered for the next projects."
         )
     );
     out.push_str(&button(
@@ -905,6 +933,17 @@ pub fn settings_section(state: &GitState, mode: SyncMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joins_the_project_folder() {
+        assert_eq!(project_dir(r"D:\Games\", "Obby"), r"D:\Games\Obby");
+        assert_eq!(
+            project_dir(r#" "C:\My Stuff" "#, " Obby "),
+            r"C:\My Stuff\Obby"
+        );
+        assert_eq!(project_dir("C:/x/", "A"), r"C:/x\A");
+        assert_eq!(project_dir("", "A"), "A");
+    }
 
     #[test]
     fn reads_the_host_state() {
